@@ -1,13 +1,15 @@
 # ! jumi/run_bot.py
 import asyncio
+import os
 import signal
 # from datetime import datetime
 # import json
 from aiogram import Bot, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from config import TELEGRAM_BOT_TOKEN, ADMIN_ID
+from config import TELEGRAM_BOT_TOKEN, ADMIN_ID, NIGHTLY_RESTART_AT
 from logs.set_logger import logger, setup as setup_logger
+from utils.common import seconds_until_local
 
 # Логирование настраивается до импорта тяжёлых модулей (эмбеддер, STT, LLM),
 # чтобы их сообщения при инициализации тоже попали в общий файл.
@@ -86,6 +88,38 @@ async def send_startup_greeting(db_users, jumis_agent):
 
 
 
+
+
+async def nightly_restart() -> None:
+    """Раз в сутки перезапускает процесс, чтобы вернуть драйверу видеопамять.
+
+    ONNX Runtime и PyTorch держат зарезервированные арены до пересоздания
+    сессий, то есть до рестарта. Посылаем себе SIGTERM — срабатывает тот же
+    штатный путь, что у `docker stop`: закрываются Telethon, сессия бота и
+    пул БД, а контейнер поднимает `restart: unless-stopped`.
+    """
+    if not NIGHTLY_RESTART_AT:
+        logger.info("[Restart] Ночной перезапуск выключен (NIGHTLY_RESTART_AT пуст)")
+        return
+
+    while True:
+        try:
+            delay = seconds_until_local(NIGHTLY_RESTART_AT)
+        except (ValueError, AttributeError) as e:
+            logger.error("[Restart] Ночной перезапуск выключен: %s", e)
+            return
+
+        logger.info(
+            "[Restart] Ночной перезапуск запланирован на %s (через %.0f мин)",
+            NIGHTLY_RESTART_AT,
+            delay / 60,
+        )
+        await asyncio.sleep(delay)
+
+        logger.warning("[Restart] Ночной перезапуск в %s — отправляю SIGTERM", NIGHTLY_RESTART_AT)
+        await asyncio.sleep(0.5)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return
 
 
 #### Запуск Телеграмм Бота #####
@@ -238,6 +272,7 @@ async def main_bot() -> None:
         llm=llm,
         queue_new_mess=queue_new_mess,
         admin_lang=lang_admin,
+        mytelethon=mytelethon,  # голосовые: запасной канал через MTProto
     )
     dp["jumis_agent"] = jumis_agent
 
@@ -252,6 +287,7 @@ async def main_bot() -> None:
 
     # Флаг для однократного запуска приветствия (защита от перезапусков)
     is_first_start = True
+    restart_task = None
 
     try:
         # Планировщик сам создаёт свои фоновые воркеры и сразу возвращает управление.
@@ -267,6 +303,10 @@ async def main_bot() -> None:
         # Напоминания о неподключённом userbot (первое сообщение придёт само,
         # когда `run()` определит состояние сессии).
         await notifier.start()
+
+        # Ночной перезапуск (05:00) — сброс кэша GPU. Отдельная задача, чтобы
+        # не участвовать в перезапуске сервисов при их сбое.
+        restart_task = asyncio.create_task(nightly_restart(), name="nightly_restart")
 
         while True:
             # Запускаем приветствие как неблокирующую фоновую задачу
@@ -319,7 +359,9 @@ async def main_bot() -> None:
     finally:
         logger.info("Shutting down: closing Telethon, bot session, DB, scheduler")
 
-        # 0. Гасим напоминания, пока сессия бота ещё открыта
+        # 0. Гасим ночной перезапуск и напоминания, пока сессия бота открыта
+        if restart_task is not None:
+            restart_task.cancel()
         await notifier.stop()
 
         # 1. Отключаем клиент Telethon

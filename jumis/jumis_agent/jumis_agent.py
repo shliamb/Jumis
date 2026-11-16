@@ -15,7 +15,13 @@ from aiogram.exceptions import TelegramRetryAfter, TelegramAPIError, TelegramBad
 from pydantic import ValidationError
 from aiogram.methods import SendRichMessage
 from aiogram.types import InputRichMessage, InlineKeyboardButton, InlineKeyboardMarkup
-from config import ADMIN_ID, USE_RICH_MESSAGES
+from config import (
+    ADMIN_ID,
+    USE_RICH_MESSAGES,
+    VOICE_API_TIMEOUT,
+    VOICE_SOURCE,
+    VOICE_WAIT_SEC,
+)
 from logs.set_logger import logger
 
 
@@ -121,10 +127,19 @@ class JumisAgent:
     # Подпись кнопки очистки под виджетом входящих (внутренний язык владельца)
     INBOX_LABELS = {"ru": "🧹 Очистить", "en": "🧹 Clear"}
 
-    def __init__(self, bot, llm, queue_new_mess: asyncio.Queue, admin_lang: str | None = "en"):
+    def __init__(
+        self,
+        bot,
+        llm,
+        queue_new_mess: asyncio.Queue,
+        admin_lang: str | None = "en",
+        mytelethon=None,
+    ):
         self.llm = llm
         self.bot = bot
         self.stt = stt
+        # Юзербот: запасной (или основной) канал для голосовых владельца.
+        self.telethon = mytelethon
         self.queue_new_mess = queue_new_mess
         self.admin_id = ADMIN_ID
         self.use_rich_message = USE_RICH_MESSAGES
@@ -867,13 +882,68 @@ class JumisAgent:
                     logger.info("🔄 [Agent] Модель сессии автоматически сброшена на 'default'")
 
 
+    async def _voice_to_text(self, message) -> str | None:
+        """Текст голосового владельца: приоритет источника + страховка.
+
+        VOICE_SOURCE="mtproto" — сначала юзербот (то же соединение, что и
+        Избранное: стабильно), потом Bot API.
+        VOICE_SOURCE="botapi"  — наоборот: Bot API, затем юзербот.
+
+        Bot API ограничен VOICE_API_TIMEOUT (10 с), а не 60: раньше три
+        попытки давали три минуты тишины. Байты через MTProto качаются только
+        при необходимости (см. SPEC jumis_agent и stt_sense).
+        """
+        duration = getattr(getattr(message, "voice", None), "duration", None)
+        bot_id = getattr(self.bot, "id", None)
+
+        async def via_mtproto(wait: float = VOICE_WAIT_SEC) -> str | None:
+            if self.telethon is None:
+                return None
+            voice = await self.telethon.take_bot_voice(
+                duration=duration, wait=wait, chat_id=bot_id
+            )
+            if voice is None:
+                return None
+            try:
+                audio = await voice.download_media(file=bytes)
+            except Exception as e:
+                logger.warning("[STT] MTProto download failed: %s", e)
+                return None
+            if not audio:
+                return None
+            logger.info("[STT] Голосовое взято через MTProto: %d байт", len(audio))
+            return await self.stt.transcribe(audio, file_extension=".ogg")
+
+        async def via_botapi() -> str | None:
+            text = await self.stt.transcribe_telegram_voice(
+                self.bot,
+                message.voice.file_id,
+                retries=1,
+                timeout=VOICE_API_TIMEOUT,
+            )
+            if text:
+                logger.info("[STT] Голосовое взято через Bot API")
+            return text
+
+        if VOICE_SOURCE == "botapi":
+            return await via_botapi() or await via_mtproto()
+
+        text = await via_mtproto()
+        if text:
+            return text
+        text = await via_botapi()
+        if text:
+            return text
+        # Пока Bot API висел 10 секунд, событие юзербота могло наконец дойти.
+        return await via_mtproto(wait=0.5)
+
     async def send_jumis_mess_handler(self, message):
             """ Запуск Агента Jumis по входящему сообщению в телеграм бот """
             message_text = None
 
             if message.content_type == "voice":
                 msg = await self.bot.send_message(self.admin_id, "🔧 STT: Transcription of audio...")
-                message_text = await self.stt.transcribe_telegram_voice(self.bot, message.voice.file_id)
+                message_text = await self._voice_to_text(message)
                 await self.bot.delete_message(chat_id=self.admin_id, message_id=msg.message_id)
                 if not message_text:
                     await message.answer("❌ Проблемы со связью или ошибками скачивания. Попробуй ещё раз.")

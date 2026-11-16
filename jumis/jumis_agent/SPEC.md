@@ -17,7 +17,8 @@
 - `send_jumis_mess_handler(message)` — входящее сообщение aiogram.
 - `queue_new_mess` — элементы `{chat_id, sender_id, recipient_id, tg_msg_id, msg_db_id, username, content, direction, msg_type, created_at}`.
 - `message.content_type`: `text`, `voice`, `video_note`, `photo`, `document` (три последних отклоняются).
-- Зависимости: `llm` (`LLMWorker`), `bot` (aiogram), `stt`, `ADMIN_ID`, `USE_RICH_MESSAGES`.
+- Зависимости: `llm` (`LLMWorker`), `bot` (aiogram), `stt`, `ADMIN_ID`, `USE_RICH_MESSAGES`,
+  `mytelethon` (юзербот — второй канал для голосовых), `VOICE_SOURCE`, `VOICE_WAIT_SEC`, `VOICE_API_TIMEOUT`.
 
 - `admin_lang: str | None` — язык владельца для подписи кнопки «Очистить»; передаёт `run_bot.get_admin_lang()` из `users.lang_code` (по умолчанию `en`).
 
@@ -42,7 +43,13 @@
 3. `show_options`: финальный текст + вопрос рендерятся в HTML и редактируют плашку с `InlineKeyboardMarkup`; кнопки получают одноразовые токены `secrets.token_hex(4)` (`callback_data = "opt:<token>"`, ≤64 байт), токен живёт 3600 с. В каждом чате активна только последняя пачка вариантов: старые токены удаляются, клавиатура предыдущего сообщения снимается. Длинный ответ (>4000 символов HTML) отправляется обычным путём, кнопки — отдельным сообщением. В чатах, отличных от `ADMIN_ID`, кнопки не создаются (ответ уходит как обычно).
 4. `consume_option(token)`: атомарно извлекает вариант (одноразовый), удаляет остальные токены чата и проверяет TTL; при просрочке/повторе возвращает `None`.
 5. `send_jumis_response`: Rich (`markdown_to_rich_html` + `SendRichMessage`) → при исключении HTML-фолбэк (`markdown_to_telegram_html` + split 4000) → аварийный plain text.
-6. Голос: `stt.transcribe_telegram_voice`, эхо-транскрипт в чат (`🎙️ ...`), затем обычный запрос.
+6. Голос: `_voice_to_text` выбирает источник по `VOICE_SOURCE`.
+   - `mtproto` (по умолчанию): ждём у юзербота сообщение нужной длительности и этого бота
+     (`take_bot_voice`, до 2.5 с),
+     качаем через MTProto и распознаём; не появилось — Bot API с таймаутом 10 с и одной попыткой;
+     после таймаута API — ещё одна короткая проверка юзербота (0.5 с), событие могло дойти за это время.
+   - `botapi`: сначала Bot API (10 с), затем MTProto.
+   Оба канала молчат → сообщение об ошибке вместо трёх минут тишины. Эхо-транскрипт (`🎙️ ...`), затем обычный запрос.
 7. `message_processing`: новый пир → удалить старый виджет, отправить новый со звуком; тот же пир → `edit_message_text`; ответ владельца (`outbound_owner`) → удалить пир из очереди; очередь пуста → удалить виджет; новый пир при существующем виджете → пересоздать. В обоих путях (`send_message` и `edit_message_text`) передаётся `reply_markup=self._inbox_keyboard()` — кнопка `inbox:clear` не теряется при перерисовке.
 8. `run_queue_worker`: берёт `queue_new_mess`, обрабатывает с `wait_for(10s)`, до 3 повторов при таймауте.
 9. `run_queue_worker` при остановке: `finally` вызывает `task_done()` только если сообщение реально взято (`task_data is not None`). Раньше отмена ожидания `get()` при SIGTERM давала `ValueError: task_done() called too many times` в момент закрытия процесса.

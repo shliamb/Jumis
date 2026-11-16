@@ -10,14 +10,14 @@
 
 - [jumis — точка входа и конфигурация](jumis/SPEC.md) — `run_bot.py` (SIGTERM → штатное закрытие), `config.py` (`IN_DOCKER`, `DB_HOST`/`DB_PORT`, `PATH_SESSION` → `state/`), `create_session.py`, `install.sh` (идемпотентная установка), `Dockerfile.jumis` + `docker-compose.yml` + `.dockerignore` (бот и база контейнерами, host-сеть, GPU).
 - [handlers](jumis/handlers/SPEC.md) — aiogram-роутеры: `/start`, `/admin` (первой строкой статус юзербота), `/login` — мастер входа в Telegram (QR/код/2FA), кнопки-варианты `ask_options` (callback), кнопка «Очистить» на виджете входящих (`inbox:clear`), fallback в агента.
-- [jumis_agent](jumis/jumis_agent/SPEC.md) — ядро агента: стриминг, tool-loop, финальный ответ с кнопками `ask_options`, рендер ответов, виджет входящих с кнопкой «Очистить», `admin_lang` для подписей.
+- [jumis_agent](jumis/jumis_agent/SPEC.md) — ядро агента: стриминг, tool-loop, финальный ответ с кнопками `ask_options`, рендер ответов, виджет входящих с кнопкой «Очистить», `admin_lang` для подписей; голосовые — `_voice_to_text` с приоритетом источника (`VOICE_SOURCE`).
 - [llm](jumis/llm/SPEC.md) — LiteLLM: каталог моделей, промпт в Markdown (`prompts/jumis_agent.md`), 30 инструментов (включая `think`, `ask_options`, обслуживание истории, бэкап БД и новости), диалог, токены.
 - [database](jumis/database/SPEC.md) — пул asyncpg (таймауты соединения/acquire/запроса), **единое место схемы** (`create_tables.py`: DDL всех таблиц, `/crTabDb` + `ensure_schema`), репозитории users/messages/memories/tasks/rss с белыми списками колонок, статусы фактов (`live`/`superseded`/`archived`) и разделы промпта (`in_prompt`), быстрая проверка `is_blocked`.
-- [telethoner](jumis/telethoner/SPEC.md) — userbot: приём/отправка личных сообщений, реакции, авто-реконнект; вход в Telegram из бота (QR → код → 2FA), состояние сессии, уведомления и суточное напоминание; один файл сессии по абсолютному пути (`<корень>/state/`, в Docker — том `./state:/state` + `SESSION_PATH`).
+- [telethoner](jumis/telethoner/SPEC.md) — userbot: приём/отправка личных сообщений, реакции, авто-реконнект; вход в Telegram из бота (QR → код → 2FA), состояние сессии, уведомления и суточное напоминание; один файл сессии по абсолютному пути (`<корень>/state/`, в Docker — том `./state:/state` + `SESSION_PATH`); кэш исходящих голосовых владельца в чате с ботом (`take_bot_voice`) для MTProto-канала.
 - [ingest](jumis/ingest/SPEC.md) — конвейер: очередь → БД, STT голосовых, векторизация, очередь виджета; чёрный список (`is_blocked`) сохраняет в историю, но не пускает в виджет.
 - [scheduler](jumis/scheduler/SPEC.md) — напоминания, будильники, cron-задачи.
 - [vector](jumis/vector/SPEC.md) — эмбеддинги `multilingual-e5-base` (768).
-- [stt_sense](jumis/stt_sense/SPEC.md) — локальный ASR Kairos на GPU.
+- [stt_sense](jumis/stt_sense/SPEC.md) — локальный ASR Kairos на GPU; Bot API с коротким таймаутом (10 с, одна попытка) как страховочный канал.
 - [jsonbackup](jumis/jsonbackup/SPEC.md) — экспорт/импорт таблиц в JSON.
 - [utils](jumis/utils/SPEC.md) — время, очистка текста, сериализация, общая механика системных кронов (`system_cron.py`).
 - [logs](jumis/logs/SPEC.md) — единый `logger`, один файл `jumis.log` + консоль, `setup()` в run_bot.
@@ -38,7 +38,7 @@ Telethon ловит личное сообщение, сохраняет его �
 
 ### Запрос владельца боту (текст или голос)
 Сообщение владельца в aiogram-бота превращается в ответ агента с возможными вызовами инструментов.
-**Шаги:** Message (Handlers -> [SPEC](jumis/handlers/SPEC.md)) -> `send_jumis_mess_handler` -> STT при голосе -> `process_agent_request` (JumisAgent -> [SPEC](jumis/jumis_agent/SPEC.md)) -> `get_tools` (промпт из `prompts/jumis_agent.md` + блоки памяти: правила, стили, паспорт, карта) + `memory.recall(prompt)` -> `refine_stream_tools` (LLM -> [SPEC](jumis/llm/SPEC.md)) -> вызовы `call_function` (SQL/Telethon/Scheduler) -> `send_jumis_response` (Rich → HTML → plain).
+**Шаги:** Message (Handlers -> [SPEC](jumis/handlers/SPEC.md)) -> `send_jumis_mess_handler` -> `_voice_to_text` при голосе (mtproto: юзербот → Bot API 10 с; иначе наоборот) -> `process_agent_request` (JumisAgent -> [SPEC](jumis/jumis_agent/SPEC.md)) -> `get_tools` (промпт из `prompts/jumis_agent.md` + блоки памяти: правила, стили, паспорт, карта) + `memory.recall(prompt)` -> `refine_stream_tools` (LLM -> [SPEC](jumis/llm/SPEC.md)) -> вызовы `call_function` (SQL/Telethon/Scheduler) -> `send_jumis_response` (Rich → HTML → plain).
 
 ### Владелец ответил собеседнику
 Ответ снимает собеседника с очереди неотвеченных, виджет обновляется или удаляется.
@@ -169,6 +169,17 @@ Telethon ловит личное сообщение, сохраняет его �
 - **Уведомления о сессии**: одно сообщение на смену состояния (без спама на сетевой обрыв), кнопка входа в нём; напоминание раз в сутки, пока вход не восстановлен.
 - **Docker:** сессия — состояние, а не код: монтируется каталог `./state` (bind-mount файла Docker заменил бы каталогом), внутрь не копируется и обратно не забирается. `IN_DOCKER=1` включает контейнерные пути и `/reset` через `sys.exit`; SIGTERM обрабатывается как Ctrl+C (`stop_grace_period: 30s`).
 - Сеть бота — `network_mode: host`: так VPN хоста покрывает Telegram и LLM, база доступна на `127.0.0.1:15433`. `docker compose down -v` запрещён — `-v` удаляет том с базой.
+- **Ночной перезапуск — 05:00**, после уборки (03:30) и бэкапа (04:30): задача
+  `nightly_restart()` в `run_bot.py` спит до `NIGHTLY_RESTART_AT`, посылает себе SIGTERM
+  (штатное закрытие), контейнер поднимает `restart: unless-stopped`. Это единственный способ
+  вернуть драйверу арены ONNX Runtime/PyTorch: `empty_cache` их не освобождает. Пустое
+  значение `NIGHTLY_RESTART_AT` выключает, кривое — лог и выключение без падения.
+- **Голосовые в чате с ботом.** По умолчанию `VOICE_SOURCE=mtproto`: сначала юзербот (то же
+  соединение, что и Избранное), затем Bot API с таймаутом **10 с** (было 60 с × 3 = 3 минуты).
+  Юзербот не качает байты заранее: кэширует до 10 сообщений на 10 минут, подбор по длительности
+  (±1 с); скачивание и распознавание — только когда Bot API не ответил. Второй источник остаётся
+  страховкой: если сессии нет, режим сам скатывается на Bot API. Настройка — `.env`/`config.py`,
+  админки нет намеренно (переключение нужно раз в полгода).
 - Версии в образе — `requirements.lock` (freeze рабочего venv); несколько пинов подняты под метаданные litellm 1.106.6 (`filelock` 3.32, `boto3`/`botocore` 1.44, `certifi` 2026.10). `requirements.txt` устарел и в образе не используется.
 - **`install.sh` идемпотентен.** Каждый шаг проверяет состояние: `.env`/`.env.llm` только дополняются (Enter — оставить текущее или пропустить пустое), сессия переносится в `state/` один раз, образ пересобирается только если файлы кода/сборки новее `Created` образа (логи, бэкапы, json и downloads из проверки исключены; `SPEC.md` в образ не входит и пересборку не вызывает), вопросы задаются только при живом терминале. Без токена/`admin_id`/`api_*` скрипт останавливается с перечнем недостающего; без единого ключа LLM — предупреждает и продолжает.
 

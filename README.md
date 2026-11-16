@@ -79,7 +79,8 @@ The list keeps growing, so there is nothing to memorise.
 
 - All conversations and memories are vectorised: things are found by meaning, not by keywords.
 - Memory is pulled into every answer and extended by the agent as you talk.
-- At night it cleans junk, compresses old conversations into digests and backs up the database. From
+- At night it cleans junk, compresses old conversations into digests and backs up the database. At
+  05:00 the bot restarts to release GPU memory. From
   the admin panel you can export and import tables as JSON by category.
 
 Limits: one owner, private chats only. It never answers anyone by itself — sending always follows

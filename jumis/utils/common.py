@@ -14,6 +14,24 @@ def get_now_datetime() -> datetime:
     """Возвращает текущее время строго в часовом поясе приложения."""
     return datetime.now(ZoneInfo(TIME_ZONE)).replace(tzinfo=None)
 
+def seconds_until_local(hhmm: str, now: datetime | None = None) -> float:
+    """Секунды до ближайшего HH:MM по часовому поясу приложения.
+
+    05:00 сегодня, если ещё не наступило, иначе завтра. Используется ночным
+    перезапуском контейнера (сброс кэша GPU). `now` — aware datetime (для
+    тестов); по умолчанию текущее время в TIME_ZONE.
+    """
+    hour, minute = (int(part) for part in hhmm.split(":"))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"некорректное время: {hhmm!r}")
+    tz = ZoneInfo(TIME_ZONE)
+    current = (now or datetime.now(tz)).astimezone(tz)
+    target = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target <= current:
+        target += timedelta(days=1)
+    return (target - current).total_seconds()
+
+
 def get_date_str() -> str:
     """Получение текущей даты и времени по настенным часам из TIME_ZONE."""
     return get_now_datetime().strftime("%Y-%m-%d %H:%M:%S")

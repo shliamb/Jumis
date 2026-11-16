@@ -103,6 +103,31 @@ PATH_BACKUPS = "/jumis/backups" if DOCKER else os.path.join(BASE_DIR, "jumis", "
 #### BUFFERING INPUT MESSAGES ####
 BUFFER_IDLE_SEC: int = 30  # Пауза молчания (в сек) перед отправкой накопителя
 
+#### VOICE (голосовые владельца в чате с ботом) ####
+
+# Откуда брать аудио:
+#   "mtproto" — сначала юзербот (уже открытое соединение, как в Избранном),
+#               потом Bot API как страховка;
+#   "botapi"  — сначала Bot API, потом юзербот.
+# MTProto на практике стабильнее: Bot API открывает новое HTTPS-соединение
+# на каждый запрос, а новые соединения через VPN рвутся чаще.
+VOICE_SOURCE = (os.environ.get("VOICE_SOURCE") or "mtproto").strip().lower()
+if VOICE_SOURCE not in ("mtproto", "botapi"):
+    VOICE_SOURCE = "mtproto"
+
+# Сколько ждать голосовое у юзербота, прежде чем идти в Bot API.
+VOICE_WAIT_SEC = 2.5
+
+# Таймаут одного запроса к Bot API. Было 60 с: три попытки = три минуты
+# тишины, пока владелец ждёт транскрибацию.
+VOICE_API_TIMEOUT = 10
+
+# Ночной перезапуск процесса (обнуляет кэш GPU: ONNX Runtime и PyTorch не
+# отдают зарезервированную видеопамять иначе). Время — HH:MM по TIME_ZONE;
+# пустая строка отключает. В Docker контейнер поднимает restart-политика.
+_nightly_restart = os.environ.get("NIGHTLY_RESTART_AT")
+NIGHTLY_RESTART_AT = "05:00" if _nightly_restart is None else _nightly_restart.strip()
+
 
 #### LLMs: ####
 

@@ -1,5 +1,7 @@
 # master/telethoner/mytelethon.py
 import asyncio
+import time
+from collections import deque
 from datetime import datetime
 from utils.common import get_now_datetime, to_app_tz_naive
 from telethon import TelegramClient, events, types, utils
@@ -18,6 +20,7 @@ from telethoner.auth import (
 class myTelethon:
     RETRY_SEC = 5      # пауза перед переподключением при сети/сбое
     LOGIN_WAIT_SEC = 300  # как часто перепроверять сессию, пока ждём вход
+    BOT_VOICE_TTL = 600   # сколько секунд держим голосовые из чата с ботом
 
     def __init__(self, queue_messages):
         self.client = None
@@ -28,6 +31,10 @@ class myTelethon:
         # Машина входа: QR/код/2FA. Клиент берёт у нас, чтобы на файл сессии
         # всегда был ровно один процесс-писатель.
         self.auth = TelethonAuth(self._ensure_client, self._relay_state)
+        # Исходящие голосовые владельца в чате с ботом: ссылки на сообщения.
+        # Байты не качаем — агент возьмёт их через MTProto, только если Bot API
+        # не справился (см. SPEC telethoner и VOICE_SOURCE в config).
+        self._bot_voices = deque(maxlen=10)
 
     async def _relay_state(self, state: AuthState, detail: str) -> None:
         if self.on_state_change:
@@ -36,6 +43,69 @@ class myTelethon:
     def health(self) -> dict:
         """Статус для `/admin` и уведомлений."""
         return self.auth.health()
+
+    # ----------------------------------------------------- голосовые для бота
+    @staticmethod
+    def _voice_duration(message) -> int | None:
+        """Длительность голосового в секундах из объекта Telethon."""
+        duration = getattr(getattr(message, "file", None), "duration", None)
+        if duration:
+            return int(duration)
+        for attr in getattr(getattr(message, "voice", None), "attributes", None) or []:
+            if isinstance(attr, types.DocumentAttributeAudio):
+                return int(attr.duration or 0) or None
+        return None
+
+    def _remember_bot_voice(self, message, chat_id: int | None = None) -> None:
+        """Запоминает исходящее голосовое в чате с ботом (без скачивания)."""
+        self._prune_bot_voices()
+        duration = self._voice_duration(message)
+        self._bot_voices.append({
+            "ts": time.monotonic(),
+            "duration": duration,
+            "chat_id": chat_id,
+            "message": message,
+        })
+        logger.debug("[Voice] Запомнено голосовое для бота: %s c", duration)
+
+    def _prune_bot_voices(self) -> None:
+        now = time.monotonic()
+        while self._bot_voices and now - self._bot_voices[0]["ts"] > self.BOT_VOICE_TTL:
+            self._bot_voices.popleft()
+
+    def _take_cached_voice(self, duration: int | None, chat_id: int | None = None):
+        """Забирает сообщение нужной длительности (±1 с) и нужного бота."""
+        if not self._bot_voices:
+            return None
+        for index, item in enumerate(self._bot_voices):
+            if chat_id is not None and item.get("chat_id") not in (None, chat_id):
+                continue
+            cached = item["duration"]
+            if duration is None or cached is None or abs(int(cached) - int(duration)) <= 1:
+                del self._bot_voices[index]
+                return item["message"]
+        return None
+
+    async def take_bot_voice(
+        self,
+        duration: int | None = None,
+        wait: float = 2.5,
+        chat_id: int | None = None,
+    ):
+        """Ждёт голосовое в кэше и отдаёт Message для скачивания через MTProto.
+
+        Возвращает None, если за `wait` секунд событие от юзербота не пришло
+        или сообщение не подошло по длительности.
+        """
+        deadline = time.monotonic() + max(0.0, wait)
+        while True:
+            self._prune_bot_voices()
+            message = self._take_cached_voice(duration, chat_id)
+            if message is not None:
+                return message
+            if time.monotonic() >= deadline:
+                return None
+            await asyncio.sleep(0.1)
 
     async def whoami(self) -> dict:
         """Имя/id аккаунта userbot для сообщений «кто подключён». Пусто — если нет."""
@@ -228,8 +298,12 @@ class myTelethon:
             if not chat:
                 return
 
-            # 3. Игнорируем чаты с ботами (даже если ты сам написал какому-то боту)
+            # 3. Чаты с ботами в общую обработку не идут. Исключение — наши
+            #    собственные голосовые, отправленные боту: агент возьмёт их
+            #    через MTProto, если Bot API не ответил (VOICE_SOURCE).
             if getattr(chat, "bot", False):
+                if event.out and event.voice:
+                    self._remember_bot_voice(event.message, getattr(chat, "id", None))
                 return
 
             # 4. Если сообщение входящее, проверяем отправителя на скам / фейк

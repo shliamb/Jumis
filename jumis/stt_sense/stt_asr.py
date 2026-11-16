@@ -74,10 +74,18 @@ class FastTranscriber:
 
     @staticmethod
     async def download_telegram_file(
-        bot, file_id: str, retries: int = 3, delay: float = 1.5
+        bot,
+        file_id: str,
+        retries: int = 1,
+        delay: float = 1.5,
+        timeout: int = 10,
     ) -> Optional[bytes]:
         """
-        Универсальный метод скачивания файла из Telegram с повторными попытками.
+        Скачивает файл через Bot API с коротким таймаутом.
+
+        Раньше здесь было 3 попытки по 60 секунд — три минуты тишины, пока
+        владелец ждёт. Теперь по умолчанию одна попытка на 10 секунд:
+        не успели — агент возьмёт то же голосовое через юзербота (MTProto).
         Возвращает байты файла или None при неудаче.
         """
         file_info = None
@@ -85,7 +93,7 @@ class FastTranscriber:
         # 1. Получаем путь к файлу
         for attempt in range(1, retries + 1):
             try:
-                file_info = await bot.get_file(file_id)
+                file_info = await bot.get_file(file_id, request_timeout=timeout)
                 break
             except Exception as e:
                 logger.warning(f"[STT] get_file error (попытка {attempt}/{retries}): {e}")
@@ -96,7 +104,7 @@ class FastTranscriber:
         # 2. Скачиваем байты
         for attempt in range(1, retries + 1):
             try:
-                stream = await bot.download_file(file_info.file_path)
+                stream = await bot.download_file(file_info.file_path, timeout=timeout)
                 return stream.read()
             except Exception as e:
                 logger.warning(f"[STT] download_file error (попытка {attempt}/{retries}): {e}")
@@ -106,12 +114,21 @@ class FastTranscriber:
 
         return None
 
-    async def transcribe_telegram_voice(self, bot, file_id: str) -> Optional[str]:
+    async def transcribe_telegram_voice(
+        self,
+        bot,
+        file_id: str,
+        retries: int = 1,
+        timeout: int = 10,
+    ) -> Optional[str]:
         """
         Высокоуровневый метод «все-в-одном» для хэндлеров Telegram.
-        Скачивает голосовое сообщение и отдаёт готовый текст.
+        Скачивает голосовое сообщение через Bot API и отдаёт текст.
+        Приоритет источника выбирает агент (см. VOICE_SOURCE).
         """
-        audio_bytes = await self.download_telegram_file(bot, file_id)
+        audio_bytes = await self.download_telegram_file(
+            bot, file_id, retries=retries, timeout=timeout
+        )
         if not audio_bytes:
             return None
 

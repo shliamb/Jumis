@@ -14,6 +14,9 @@
 - `.env`: `telegram_bot_token`, `admin_id`, `api_id`, `api_hash`, `USER_DB`, `PASSWORD_DB`, `POSTGRES_DB`, `LOG_LEVEL`; необязательные `TZ`, `PUID`/`PGID` (см. `docker-compose.yml`).
 - Переменные окружения/константы в `config.py`: `IN_DOCKER` → `DOCKER` (запуск в контейнере), `DB_HOST`/`DB_PORT` → `HOST`/`PORT` (по умолчанию `localhost:15433`; в compose — `127.0.0.1:15433`, порт публикует сервис postgres), `TIME_ZONE`, `HISTORY_LIMIT`, `LLM_TIMEOUT`, `LLM_TEMPERATURE`, `USE_RICH_MESSAGES`, `BUFFER_IDLE_SEC`, `PATH_SESSION`, `TELETHON_CATCH_UP`; логирование: `LOG_LEVEL`, `LOG_TO_CONSOLE`, `LOG_MAX_SIZE_MB`, `LOG_BACKUP_COUNT`.
 - `SESSION_PATH` (окружение) — путь к файлу сессии; в compose `/state/session_jumis.session` (том `./state:/state`); пусто/нет — `<корень>/state/session_jumis.session`.
+- Ночной перезапуск: `NIGHTLY_RESTART_AT` (`05:00` по умолчанию; пустая строка — выключено).
+- Голосовые владельца: `VOICE_SOURCE` (`mtproto` по умолчанию или `botapi`), `VOICE_WAIT_SEC` (2.5 с),
+  `VOICE_API_TIMEOUT` (10 с); `mytelethon` передаётся в `JumisAgent` для запасного канала.
 - Запуск: `python jumis/run_bot.py` из корня проекта или `docker compose up -d --build`; Python добавляет каталог `jumis/` в `sys.path`, поэтому плоские импорты (`from config import ...`) работают.
 - `create_session.py` интерактивно запрашивает телефон и код Telegram (резервный путь при живом боте не запускать).
 
@@ -50,6 +53,14 @@
 11. Контейнер (`IN_DOCKER=1`): `DOCKER=True` переключает пути на `/jumis/logs`, `/jumis/backups`, `/jumis/json`, `/jumis/downloads` — они совпадают с томами compose, поэтому логи, бэкапы и JSON остаются на хосте в `./jumis/...`, модели берутся из `./models_cache` (`HF_HOME`, `TORCH_HOME`), файл сессии — из `./state` (том `/state`). `/reset` в контейнере делает `sys.exit(0)`, процесс поднимает `restart: unless-stopped`.
 12. `SIGTERM` (`docker stop`) обрабатывается в `__main__` и превращается в `KeyboardInterrupt`: `asyncio.run` отменяет главную задачу, `finally` закрывает Telethon, сессию бота, пул БД и планировщик; `stop_grace_period: 30s` даёт на это время.
 13. Порядок остановки контейнера: Docker шлёт `SIGTERM` процессу Python (PID 1 — `init: true`), тот идёт тем же путём, что Ctrl+C; при 30 с без завершения Docker добивает контейнер, но сессия и пул уже закрыты штатно.
+14. Голосовые в чате с ботом: `JumisAgent._voice_to_text` берёт сообщение из кэша юзербота
+    (`mytelethon.take_bot_voice`) и качает через MTProto; Bot API — страховка с таймаутом 10 с.
+    `run_bot` передаёт `mytelethon` в конструктор агента, отдельных процессов/сессий не появляется.
+
+15. Ночной перезапуск (05:00, после уборки 03:30 и бэкапа 04:30): отдельная задача
+    `nightly_restart()` спит до `NIGHTLY_RESTART_AT`, затем посылает себе SIGTERM —
+    штатное закрытие Telethon/БД, контейнер поднимает `restart: unless-stopped`.
+    Сбрасывает арены ONNX Runtime и PyTorch, накопленные за день.
 
 ## Обработка ошибок
 
@@ -57,4 +68,6 @@
 - Сбой памяти (блоки промпта, подхват, ночная уборка) не валит старт и не ломает ответы: ошибка пишется в лог, соответствующий шаг пропускается.
 - Сбой userbot (нет сессии, отозванный ключ, нет сети) не валит бота: `mytelethon.run` живёт своим циклом и сообщает состояние; ошибка уведомления логируется и на работу сервисов не влияет.
 - Файл сессии занят вторым процессом → состояние `locked` и предупреждение владельцу вместо бесконечного переподключения.
+- Невалидное `NIGHTLY_RESTART_AT` (не `HH:MM`) → error в лог, ночной перезапуск выключается,
+  бот продолжает работу.
 - В Docker путь к сессии задаётся `SESSION_PATH`; монтируется **каталог** `./state` (bind-mount несуществующего файла Docker заменил бы каталогом). Контейнер и локальный запуск одновременно нельзя — у файла сессии один писатель.
