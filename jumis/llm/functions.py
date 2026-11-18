@@ -1,9 +1,9 @@
 # jumis/llm/functions.py
 import asyncio
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 from vector import embedder
 from utils.common import sanitize_human_text, get_now_datetime, get_date_str, to_cleen, get_date_datetime, to_app_tz_naive
-from datetime import datetime, timezone, timedelta
+from datetime import datetime
 from croniter import croniter
 from config import ADMIN_ID
 from logs.set_logger import logger
@@ -11,7 +11,6 @@ from logs.set_logger import logger
 from cleaner.task import TITLE as _CLEANER_CRON_TITLE  # noqa: F401
 from pgbackup.task import TITLE as _BACKUP_CRON_TITLE  # noqa: F401
 from utils.system_cron import is_system_cron as is_system_task
-import json
 
 
 
@@ -158,7 +157,8 @@ async def get_categories_facts(db_memory=None) -> str:
 async def background_vectorize_fact(fact_id: int, content: str, db_memory):
     """Фоновая векторизация факта и обновление его записи в БД."""
     try:
-        # 1. Получаем вектор
+        # 1. Получаем вектор. None — штатный исход: без вектора факт всё равно живёт.
+        embedding = None
         if embedder:
             try:
                 embedding = await embedder.get_embedding(content)
@@ -166,6 +166,10 @@ async def background_vectorize_fact(fact_id: int, content: str, db_memory):
                 logger.error("[background_vectorize_fact] Ошибка получения эмбеддинга: %s", e)
         else:
             logger.warning("[background_vectorize_fact] Embedder не передан.")
+
+        if not embedding:
+            logger.error("[background_vectorize_fact] Вектор не получен для fact_id=%s", fact_id)
+            return
 
         fact_data = {
             "id": fact_id,
@@ -287,6 +291,11 @@ async def search_facts(
     if not embedding_query:
         logger.error("Failed to generate embedding for query: %s", query)
         return "Error: Could not process search query embedding."
+
+    try:
+        limit = max(1, min(int(limit or 10), 50))
+    except (TypeError, ValueError):
+        limit = 10
 
     # Универсальный вызов: отработает и глобально, и по фильтрам (любым комбинациям)
     facts: list[dict] = await db_memory.search_vectors(
@@ -604,16 +613,22 @@ async def search_users(
 
     vector = None
 
-    # 1. Если есть текстовый запрос и доступен embedder — генерируем вектор
+    # 1. Если есть текстовый запрос и доступен embedder — генерируем вектор.
+    #    Запрос кодируем как query: алиасы в базе лежат как passage.
     if query and str(query).strip():
         clean_query = str(query).strip()
         if embedder:
             try:
-                vector = await embedder.get_embedding(clean_query)
+                vector = await embedder.get_embedding(clean_query, is_query=True)
             except Exception as e:
                 logger.error("[search_users] Ошибка получения эмбеддинга: %s", e)
         else:
             logger.warning("[search_users] Embedder не передан, поиск будет только по тексту.")
+
+    try:
+        limit = max(1, min(int(limit or 5), 20))
+    except (TypeError, ValueError):
+        limit = 5
 
     # 2. Поиск в БД (БД сама решает: искать по vector, по query или гибридно)
     users = await db_users.search_users(
@@ -697,19 +712,25 @@ async def msg_search(
     if not db_messages:
         return "Error: Database service 'db_messages' is not available."
 
+    # Запрос кодируем как query: сообщения в базе лежат как passage.
+    embedding_query = None
     if embedder:
         try:
-            embedding_query = await embedder.get_embedding(query)
+            embedding_query = await embedder.get_embedding(query, is_query=True)
         except Exception as e:
             logger.error(f"[msg_search] Ошибка генерации эмбеддинга для '{query}': {e}")
             return "Error: Could not process search query embedding."
-        else:
-            logger.warning("[msg_search] Embedder не передан")
-
+    else:
+        logger.warning("[msg_search] Embedder не передан")
 
     if not embedding_query:
         logger.error("[msg_search] Вектор для запроса '%s' не получен.", query)
         return "Error: Could not process search query embedding."
+
+    try:
+        limit = max(1, min(int(limit or 5), 50))
+    except (TypeError, ValueError):
+        limit = 5
 
     # Векторный поиск по таблице messages
     messages: list[dict] = await db_messages.search_similar_messages(
@@ -1854,7 +1875,7 @@ FUNCTIONS = {
             "type": "object",
             "properties": {
                 # --- Идентификаторы (нужен хотя бы один) ---
-                "user": {
+                "user_id": {
                     "type": "integer", 
                     "description": "Internal database user ID (PK)."
                 },
@@ -2033,7 +2054,7 @@ FUNCTIONS = {
                 },
                 "scheduled_at": {
                     "type": "string",
-                    "description": "Execution timestamp in ISO format WITHOUT timezone offset (e.g., '2026-09-12T17:00:00'). Use exact local wall-clock time."
+                    "description": "Execution timestamp in ISO format WITHOUT timezone offset (e.g., '2026-09-12T17:00:00'). Use exact local wall-clock time. Required for one-time tasks; for recurring tasks pass cron_expression instead (the first run is computed automatically)."
                 },
                 "cron_expression": {
                     "type": "string",
@@ -2053,7 +2074,7 @@ FUNCTIONS = {
                 #     "description": "Maximum number of retry attempts in nag mode before giving up."
                 # }
             },
-            "required": ["title", "agent_instruction", "scheduled_at"]
+            "required": ["title", "agent_instruction"]
         }
     },
 
@@ -2115,7 +2136,7 @@ FUNCTIONS = {
                 "status": {
                     "type": "string",
                     "enum": ["pending", "running", "completed", "expired", "cancelled"],
-                    "description": "Filter tasks by status (defaults to 'pending')."
+                    "description": "Filter tasks by status. Omit to list tasks in all statuses."
                 },
                 "limit": {
                     "type": "integer",

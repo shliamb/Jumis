@@ -32,10 +32,10 @@
 1. `refresh_catalog`: из `litellm.model_cost` берутся только `mode == "chat"` и провайдеры с ключами; исключаются прокси-шлюзы (`openrouter/`, `groq/`, …), имена с `:` и `anthropic.`; сохраняются цены и лимиты.
 2. `refresh_llm_models`: профиль админа из `users` → `model_default/model_cheap/model_smart`, `current_model = model_default`; при отсутствии профиля — `DEFAULT_FALLBACK_MODEL`.
 3. `change_model("default"|"cheap"|"smart"|"provider/model")`: переключает `current_model`, возвращает bool.
-4. `get_tools_for_agent`: deepcopy схемы, подстановка enum категорий из `db_memory.fact_categories` / `db_users.users_categories` (фолбэки `fact` / `not_defined`).
+4. `get_tools_for_agent`: deepcopy схемы, подстановка enum категорий из `db_memory.fact_categories` / `db_users.users_categories` (фолбэки `fact` / `not_defined`); для `search_users` тем же enum заполняется `category`.
 4a. `get_tools("jumis_agent")`: к промпту из файла добавляются блоки памяти (`Memory.prompt_blocks`): разделы правил/стилей/паспорта и карта архива. Собираются из БД на каждый запрос, поэтому правка факта видна уже в следующем ответе; сбой памяти даёт пустой блок, промпт не ломается.
 5. `call_function`: по сигнатуре функции автоматически внедряет `db_memory`, `db_users`, `db_messages`, `db_tasks`, `scheduler`, `mytelethon`, `jumis_agent`, `queue_new_mess`, `llm`, `cleaner`, `backups`, `rss`, `memory`; поддерживает callable и `{"function": ...}`.
-6. `_call_request`: валидация `dialog` → при битом JSON откат на `old_dialog`; system добавляется первым; `backup_dialog` для отката при ошибке; стрим через `stream_wrapper`, успешное завершение сохраняет `old_dialog = deepcopy(dialog)`.
+6. `_call_request`: валидация `dialog` → при битом JSON или разорванной паре `tool_calls`/`tool` откат на `old_dialog`; system ставится первым, история — после него; `backup_dialog` для отката при ошибке; стрим через `stream_wrapper`, успешное завершение сохраняет `old_dialog = deepcopy(dialog)`.
 7. `_safe_trim` режет историю до `HISTORY_LIMIT`, начиная с ближайшего `user` (не рвёт tool-пары).
 8. `refine_stream_tools` накапливает tool_calls по `index`, отдаёт их одним блоком после конца стрима.
 9. `litellm.cache = Cache(type="local")`, `litellm.callbacks = [DBTokenLogger()]`.
@@ -51,7 +51,7 @@
 14. Инструменты обслуживания истории (модуль `cleaner`): `cleanup_scan` — сухой отчёт уборки; `cleanup_run(confirm=true)` — без `confirm` только объясняет, что удаление необратимо; `digest_run(max_batches=3)` — порционная самаризация старых батчей (сырое удаляется после дайджеста); `digest_list(chat_id, limit=5)` — сохранённые дайджесты.
 15. Инструменты бэкапа (модуль `pgbackup`): `backup_now` — снять дамп сейчас (безопасно: только чтение базы + файл, старые копии сворачиваются до 3); `backup_list(limit=10)` — список файлов с размером и датой + подсказка по восстановлению. Подтверждения не требуют.
 
-15. Защита системного крона: `del_task` возвращает `[FORBIDDEN]` для `task_type='system_cron'` (строку нельзя удалить, только поставить на паузу); `update_task` для неё разрешает менять только `status` — название, тип, `cron_expression` и инструкция защищены.
+15a. Защита системного крона: `del_task` возвращает `[FORBIDDEN]` для `task_type='system_cron'` (строку нельзя удалить, только поставить на паузу); `update_task` для неё разрешает менять только `status` — название, тип, `cron_expression` и инструкция защищены.
 
 16. Новости (`rss`): `rss_digest(hours, fresh)` → сводка + сохранение в `rss_digests`; `rss_archive(days, query, limit, digest_id)` → короткие выжимки или полная по id; `rss_feeds()` → список с состоянием; `rss_feeds_edit(add, remove, note)` → добавление/удаление одного фида. Внедрение сервиса — по имени параметра `rss` (как `cleaner` и `backups`): `LLMWorker.rss` ставится в `run_bot` после создания модуля.
 17. Правило в системном промпте: сводку владельцу отдавать как есть — со сносками в скобках и блоком выводов, не пересказывая своими словами и не добавляя фактов, которых в сводке нет.
@@ -59,6 +59,14 @@
 18. Память (`memory`): `write_fact` перед вставкой считает вектор один раз и ищет живые факты с близостью ≥ 0.93; при совпадении НЕ пишет, а возвращает `NOT SAVED: … #id … update_fact(id=…)` — так память перестаёт плодить копии. Вектор при записи сохраняется сразу, фоновая задача остаётся только фолбэком на случай сбоя эмбеддера.
 19. `update_fact` подключён агенту: правка факта пересчитывает его вектор, поэтому попадание в поиск не деградирует. `search_facts` кодирует запрос как `query` (у e5 разные префиксы `query:`/`passage:`), возвращает только живые факты и всегда печатает `#id`, чтобы следующий шаг мог быть `update_fact`.
 20. Категории в enum и в промпте совпадают: пять разделов (`rule`, `style_owner`, `style_client`, `style_personal`, `profile`) помечены `in_prompt` и рендерятся в system, остальные — полки карты памяти.
+
+21. `msg_search`/`msg_range` ищут только по строкам, сохранённым в `messages`. Медиа с подписью сейчас не сохраняется (см. [SPEC ingest](../ingest/SPEC.md), Roadmap P0), поэтому по таким сообщениям поиск ничего не вернёт — это ограничение данных, а не инструмента.
+
+22. `_call_request` ставит `system` **первым**, история идёт после него. Раньше system добавлялся в конец, и правила/стили читались после тридцати сообщений переписки — исправлено, поведение совпадает с описанием в п. 6.
+23. Субагент обязан передавать свой пустой `dialog=[]` (так делают `rss`, `memory.cleaning`, `cleaner.digest`). При `dialog=None` берётся `self.dialog` владельца: ночная самаризация раньше так и делала и тащила переписку в запрос.
+24. `call_function` логирует неизвестный инструмент и исключение внутри инструмента; контракт возврата не меняется (`{"error": ...}` уходит модели).
+25. `search_facts` и `msg_search` ограничивают `limit` значением 50, `search_users` — 20. `search_users.category` получает `enum` категорий пользователей, как `update_user.user_category`.
+26. `background_vectorize_fact` при отсутствии вектора пишет error и выходит — не пытается обновить запись с `embedding=None`.
 
 ## Обработка ошибок
 
@@ -78,3 +86,5 @@
 - Файл промпта не читается → `load_prompt` пишет `logger.error` и возвращает `FALLBACK_SYSTEM`: агент остаётся работоспособным.
 - Сбой `Memory.prompt_blocks` → блок памяти не добавляется (лог), остальной промпт и инструменты работают.
 - `write_fact` без эмбеддера: факт пишется без вектора и догоняется фоновой задачей; при сбое эмбеддинга — тот же путь.
+
+- `json_validation` проверяет не только JSON аргументов, но и пары `tool_calls` → `tool`: если после assistant с tool_calls нет ответов с теми же `tool_call_id`, диалог считается битым и откатывается до запроса (иначе API отвечает 400 «insufficient tool messages»).

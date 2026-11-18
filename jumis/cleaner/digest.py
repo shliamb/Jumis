@@ -15,7 +15,7 @@
 from collections import defaultdict
 
 from logs.set_logger import logger
-from utils.common import get_now_datetime, to_app_tz_naive
+from utils.common import to_app_tz_naive
 
 
 # Карантин: сообщения моложе этого срока не трогаем вообще.
@@ -312,7 +312,12 @@ class Digester:
         )
         body = "\n".join(_render_message(row) for row in batch)
 
-        response = await self.llm.simple_call(system=SYSTEM_PROMPT, question=header + body)
+        # Свой пустой диалог: это субагент, переписка владельца сюда попадать не должна.
+        response = await self.llm.simple_call(
+            system=SYSTEM_PROMPT,
+            dialog=[],
+            question=header + body,
+        )
         if isinstance(response, dict):
             return response.get("content") or ""
         return str(response or "")

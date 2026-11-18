@@ -2,13 +2,13 @@
 import os
 import copy
 import asyncio
+import json
+import inspect
 import litellm
 from litellm import acompletion
-from litellm.exceptions import Timeout, APIError
+from litellm.exceptions import Timeout
 from dotenv import load_dotenv
-import inspect
-from typing import AsyncGenerator, AsyncIterator, Tuple, Dict, Any, List, Optional
-import json
+from typing import AsyncIterator, Dict, Any, List
 
 from llm.agents import AGENTS
 from llm.functions import FUNCTIONS
@@ -133,16 +133,6 @@ class LLMWorker:
             logger.warning("Missing API keys in .env.llm: %s", ", ".join(missing))
 
 
-    def _get_active_providers(self) -> set[str]:
-        """Определяет активные провайдеры по наличию API-ключей в .env"""
-        active = set()
-        for env_key, provider_name in self.ENV_PROVIDER_MAP.items():
-            key_val = os.getenv(env_key)
-            if key_val and key_val.strip():
-                active.add(provider_name)
-        return active
-
-
     def refresh_catalog(self) -> None:
         """
         Сканирует реестр LiteLLM и формирует список доступных чат-моделей 
@@ -261,7 +251,14 @@ class LLMWorker:
 
         # Доп-вариант: если передали прямое имя модели (например, "anthropic/claude-3-5-sonnet")
         elif "/" in name_model:
-            self.current_model = name_model.strip()
+            requested = name_model.strip()
+            # Каталог мог не собраться (нет ключей) — тогда не мешаем.
+            if self.available_models and requested not in self.available_models:
+                logger.warning(
+                    "⚠️ [LLM] Модель '%s' отсутствует в каталоге доступных — переключаю как есть.",
+                    requested,
+                )
+            self.current_model = requested
             logger.info(f"🎯 [LLM] Модель кастомно переключена: {old_model} ➡️ {self.current_model}")
             return True
 
@@ -347,6 +344,11 @@ class LLMWorker:
                 if "user_category" in properties:
                     properties["user_category"]["enum"] = users_category_names
 
+                # search_users фильтрует по полке пользователей тем же именем,
+                # что и update_user, — подставляем тот же enum.
+                if func_name == "search_users" and "category" in properties:
+                    properties["category"]["enum"] = users_category_names
+
                 tools.append({
                     "type": "function",
                     "function": {
@@ -400,6 +402,7 @@ class LLMWorker:
             """
             entry = self.functions.get(func_name)
             if entry is None:
+                logger.error("Tool '%s' is not registered in FUNCTIONS", func_name)
                 return {"error": f"Function '{func_name}' not found"}
 
             # Определяем вызываемый объект
@@ -408,6 +411,7 @@ class LLMWorker:
             elif isinstance(entry, dict) and 'function' in entry:
                 func = entry['function']
             else:
+                logger.error("Invalid registration for tool '%s': %s", func_name, type(entry))
                 return {"error": f"Invalid registration for function '{func_name}': {type(entry)}"}
 
             try:
@@ -437,6 +441,7 @@ class LLMWorker:
                     return func(**call_kwargs)
 
             except Exception as e:
+                logger.error("Tool '%s' failed: %s", func_name, e, exc_info=True)
                 return {"error": f"Function '{func_name}' failed: {str(e)}"}
 
 
@@ -502,6 +507,31 @@ class LLMWorker:
                                     )
                                     return False
 
+                        # 4. Пары tool_calls -> tool. API отвечает 400, если после
+                        # assistant с tool_calls нет tool-ответов с теми же id
+                        # (так ломался диалог 9 ноября). Проверяем до запроса.
+                        call_ids = [
+                            tc.get("id") for tc in tool_calls
+                            if isinstance(tc, dict) and tc.get("id")
+                        ]
+                        if call_ids:
+                            answered = set()
+                            nxt = idx + 1
+                            while (
+                                nxt < len(dialog)
+                                and isinstance(dialog[nxt], dict)
+                                and dialog[nxt].get("role") == "tool"
+                            ):
+                                answered.add(dialog[nxt].get("tool_call_id"))
+                                nxt += 1
+
+                            missing = [cid for cid in call_ids if cid not in answered]
+                            if missing:
+                                logger.error(
+                                    f"❌ [Validation] В msg #{idx} нет tool-ответов для id: {missing}"
+                                )
+                                return False
+
             return True
 
         except Exception as e:
@@ -543,8 +573,11 @@ class LLMWorker:
                     logger.warning("⚠️ [LLM] Обнаружен битый JSON диалога для Субагента! Сбрасываем контекст.")
                     target_dialog = []
 
-        temp_messages = copy.deepcopy(target_dialog) if target_dialog else []
-        temp_messages.append({"role": "system", "content": system})
+        # System идёт первым, история — после него: правила и стили должны
+        # читаться до диалога, а не после тридцати сообщений переписки.
+        temp_messages = [{"role": "system", "content": system}]
+        if target_dialog:
+            temp_messages.extend(copy.deepcopy(target_dialog))
 
         if question:
             temp_messages.append({"role": "user", "content": question})

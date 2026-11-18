@@ -5,10 +5,8 @@ import json
 import re
 import html
 import secrets
-import traceback
 import markdown
 from llm.agents import TOOL_DESCRIPTIONS
-from aiogram.enums import ParseMode
 from html.parser import HTMLParser
 from stt_sense import stt
 from aiogram.exceptions import TelegramRetryAfter, TelegramAPIError, TelegramBadRequest, ClientDecodeError
@@ -488,6 +486,25 @@ class JumisAgent:
             )
 
 
+    def _pending_unread(self) -> list[dict]:
+        """Очередь неотвеченных в компактном виде.
+
+        Одно представление и для уведомления агенту (`check_notif_mess`),
+        и для инструмента `get_pending_queue`.
+        """
+        unread_info = []
+        for peer_id, data in self.pending_peers.items():
+            username = data.get("username")
+            u_name = f"@{username}" if username and username != "Без юзернейма" else "без username"
+            unread_info.append({
+                "peer_id": peer_id,
+                "username": u_name,
+                "unread_count": data.get("count", 1),
+                "last_text": data.get("last_text", "")
+            })
+        return unread_info
+
+
     async def check_notif_mess(self):
             """
             Проверяет очередь pending_peers и инжектит контекст неотвеченных сообщений 
@@ -497,15 +514,7 @@ class JumisAgent:
                 return
 
             # 1. Собираем компактный список неотвеченных
-            unread_info = []
-            for peer_id, data in self.pending_peers.items():
-                u_name = f"@{data['username']}" if data.get("username") and data["username"] != "Без юзернейма" else "без username"
-                unread_info.append({
-                    "peer_id": peer_id,
-                    "username": u_name,
-                    "unread_count": data.get("count", 1),
-                    "last_text": data.get("last_text", "")
-                })
+            unread_info = self._pending_unread()
 
             # 2. Уникальный ID для mock-вызова (чтобы API не ругался на дубли каллов)
             mock_call_id = f"call_auto_pending_{int(time.time())}"
@@ -790,7 +799,23 @@ class JumisAgent:
 
                         options_payload = None
                         for tc in tool_calls_info:
-                            args = json.loads(tc['arguments']) if isinstance(tc['arguments'], str) else tc['arguments']
+                            # Битые аргументы одного вызова не должны ломать весь ход:
+                            # отвечаем модели ошибкой tool-сообщением и идём дальше.
+                            try:
+                                args = json.loads(tc['arguments']) if isinstance(tc['arguments'], str) else tc['arguments']
+                            except json.JSONDecodeError as e:
+                                logger.error(
+                                    "Tool '%s' arguments are not valid JSON: %s", tc['name'], e
+                                )
+                                await self.llm.add_tool_response(
+                                    tc['id'],
+                                    json.dumps(
+                                        {"error": f"Invalid JSON arguments: {e}. Fix the arguments and call again."},
+                                        ensure_ascii=False,
+                                    ),
+                                )
+                                continue
+
                             result = await self.llm.call_function(tc['name'], args)
                             # ask_options отдаёт маркер: показать кнопки и закрыть итерацию
                             if isinstance(result, dict) and result.get("status") == "options_shown":
@@ -1214,15 +1239,7 @@ class JumisAgent:
         if not self.pending_peers:
             return json.dumps({"status": "empty", "unread_peers_count": 0}, ensure_ascii=False)
 
-        unread_info = []
-        for peer_id, data in self.pending_peers.items():
-            u_name = f"@{data['username']}" if data.get("username") and data["username"] != "Без юзернейма" else "без username"
-            unread_info.append({
-                "peer_id": peer_id,
-                "username": u_name,
-                "unread_count": data.get("count", 1),
-                "last_text": data.get("last_text", "")
-            })
+        unread_info = self._pending_unread()
 
         return json.dumps({
             "status": "success",
