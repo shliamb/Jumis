@@ -14,9 +14,9 @@
 SECTION_LIMITS = {
     "rule": 2400,
     "profile": 6000,   # паспорт важнее всего: адрес, график, цены, семья, долги
-    "style_owner": 1000,
-    "style_client": 1000,
-    "style_personal": 1000,
+    "style_owner": 1200,
+    "style_client": 1200,
+    "style_personal": 1200,
 }
 DEFAULT_SECTION_LIMIT = 1200
 
@@ -74,6 +74,16 @@ def render_sections(sections: list[dict], total_limit: int = TOTAL_LIMIT) -> str
         block = f"## {title}\n" + "\n".join(lines)
         if skipped:
             block += f"\n- …{skipped} more facts on this shelf, fetch them with `search_facts`"
+
+        # Ссылка на условные факты того же раздела: они не в промпте,
+        # но агент должен знать, что они существуют.
+        archive = int(section.get("archive") or 0)
+        if archive:
+            name = section.get("name") or ""
+            block += (
+                f"\n- …в архиве ещё {archive}: "
+                f"search_facts(category='{name}')"
+            )
         blocks.append(block)
 
     return "\n\n".join(blocks)

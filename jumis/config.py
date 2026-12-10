@@ -21,6 +21,14 @@ def _env_int(name: str):
         return None
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    """bool из окружения: 1/true/yes/on/да. Пусто или мусор → default."""
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    return str(raw).strip().lower() in ("1", "true", "yes", "on", "да")
+
+
 # =====================================================================
 # TIMEZONE & TIME MANAGEMENT ARCHITECTURE / АРХИТЕКТУРА ВРЕМЕНИ
 # =====================================================================
@@ -122,9 +130,18 @@ VOICE_WAIT_SEC = 2.5
 # тишины, пока владелец ждёт транскрибацию.
 VOICE_API_TIMEOUT = 10
 
+# Локальная транскрибация голосовых (Kairos ASR на GPU).
+# 1 — при старте загружать модель и занимать видеопамять;
+# 0 — не загружать вообще (голосовые не расшифровываются, VRAM свободна).
+# Значение по умолчанию для установки; ручной выбор в админке (/stt) хранится
+# в БД и перекрывает его. В .env появился только с этой версии, поэтому для
+# старых установок по умолчанию оставляем включённой — как было раньше.
+STT_ENABLED = _env_bool("STT_ENABLED", True)
+
 # Ночной перезапуск процесса (обнуляет кэш GPU: ONNX Runtime и PyTorch не
 # отдают зарезервированную видеопамять иначе). Время — HH:MM по TIME_ZONE;
 # пустая строка отключает. В Docker контейнер поднимает restart-политика.
+# Если локальная транскрибация выключена, задача не запускается вовсе.
 _nightly_restart = os.environ.get("NIGHTLY_RESTART_AT")
 NIGHTLY_RESTART_AT = "05:00" if _nightly_restart is None else _nightly_restart.strip()
 

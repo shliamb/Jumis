@@ -80,13 +80,12 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
+
+    # GPU-доступ сюда НЕ вписан: на машине без NVIDIA compose падал бы на
+    # старте. При наличии GPU install.sh создаёт docker-compose.override.yml
+    # (см. docker-compose.gpu.yml) — compose подхватывает его автоматически.
+    # Доступ к устройству не занимает видеопамять: её берёт только загрузка
+    # модели Kairos, а она включается флагом STT_ENABLED / кнопкой /stt.
 
 volumes:
   postgres_data:

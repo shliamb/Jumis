@@ -91,23 +91,36 @@ class IngestionWorker:
         direction = "outbound_owner" if sender_id == self.admin_id else "inbound_peer"
         is_favourites = (sender_id == self.admin_id and chat_id == self.admin_id)
 
-        # Расшифровка голосовых из RAM
-        if msg_type == "voice" and audio_bytes:
-            try:
-                logger.info(f"[STT] Расшифровка голосового из RAM для chat_id={chat_id}...")
-                transcribed_text = await stt.transcribe(audio_bytes, file_extension=".ogg")
-                content = transcribed_text.strip() if (transcribed_text and transcribed_text.strip()) else "[Голосовое сообщение без речи]"
-                logger.info("[STT] Transcribed chat_id=%s chars=%d", chat_id, len(content or ""))
-            except Exception as e:
-                logger.error(f"[STT] Ошибка расшифровки аудио для chat_id={chat_id}: {e}")
-                content = "[Ошибка расшифровки голосового]"
+        # Расшифровка голосовых: при выключенной локальной STT аудио даже не
+        # скачивается (см. telethoner) — в историю идёт понятная заглушка.
+        voice_ready = False
+        if msg_type == "voice":
+            if not stt.enabled:
+                content = "[Голосовое: транскрибация выключена]"
+                logger.info("[STT] Голосовое chat_id=%s: транскрибация выключена", chat_id)
+            elif audio_bytes:
+                try:
+                    logger.info(f"[STT] Расшифровка голосового из RAM для chat_id={chat_id}...")
+                    transcribed_text = await stt.transcribe(audio_bytes, file_extension=".ogg")
+                    content = transcribed_text.strip() if (transcribed_text and transcribed_text.strip()) else "[Голосовое сообщение без речи]"
+                    voice_ready = True
+                    logger.info("[STT] Transcribed chat_id=%s chars=%d", chat_id, len(content or ""))
+                except Exception as e:
+                    logger.error(f"[STT] Ошибка расшифровки аудио для chat_id={chat_id}: {e}")
+                    content = "[Ошибка расшифровки голосового]"
+            else:
+                content = "[Голосовое: не удалось получить аудио]"
+                logger.warning("[STT] Голосовое chat_id=%s без аудио", chat_id)
 
         # VOICE + FAVORITES MESSAGES
         if is_favourites:
             if msg_type == "voice":
-                logger.info("[STT] Favorites voice transcribed: chat_id=%s chars=%d", chat_id, len(content or ""))
-                # Отправляем расшифрованный текст обратно в Избранное
-                await self.telethon_client.send_message(message_text=content, telegram_id=chat_id, username=None)
+                if voice_ready:
+                    logger.info("[STT] Favorites voice transcribed: chat_id=%s chars=%d", chat_id, len(content or ""))
+                    # Отправляем расшифрованный текст обратно в Избранное
+                    await self.telethon_client.send_message(message_text=content, telegram_id=chat_id, username=None)
+                else:
+                    logger.info("[STT] Favorites voice skipped (%s)", content)
             return
 
         # 1. ADD USER (входящие) Admin нажимает в первые /start

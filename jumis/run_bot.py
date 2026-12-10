@@ -1,5 +1,6 @@
 # ! jumi/run_bot.py
 import asyncio
+import html
 import os
 import signal
 # from datetime import datetime
@@ -7,7 +8,8 @@ import signal
 from aiogram import Bot, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from config import TELEGRAM_BOT_TOKEN, ADMIN_ID, NIGHTLY_RESTART_AT
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from config import TELEGRAM_BOT_TOKEN, ADMIN_ID, NIGHTLY_RESTART_AT, STT_ENABLED
 from logs.set_logger import logger, setup as setup_logger
 from utils.common import seconds_until_local
 
@@ -22,10 +24,13 @@ from database.users import DBUsers
 from database.messages import DBMessages
 from database.tasks import DBTasks
 from database.rss import DBRss
+from database.settings import DBSettings
 from scheduler.scheduler import SmartScheduler
 # from response.worker import ResponseWorker
 from jumis_agent.jumis_agent import JumisAgent
 from jsonbackup.json_backup import JsonBackup
+from stt_sense import stt
+from vector import embedder
 
 from handlers import ALL_ROUTERS
 from database import db
@@ -86,6 +91,50 @@ async def send_startup_greeting(db_users, jumis_agent):
         logger.warning("Failed to send startup greeting: %s", e)
 
 
+def _stt_failure_keyboard(lang: str) -> InlineKeyboardMarkup:
+    if lang == "ru":
+        rows = [
+            [InlineKeyboardButton(text="🔁 Попробовать снова", callback_data="stt:retry")],
+            [InlineKeyboardButton(text="⏹ Оставить выключенной", callback_data="stt:off")],
+        ]
+    else:
+        rows = [
+            [InlineKeyboardButton(text="🔁 Try again", callback_data="stt:retry")],
+            [InlineKeyboardButton(text="⏹ Keep it off", callback_data="stt:off")],
+        ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def notify_stt_failure(bot, lang: str, error: str, auto_disabled: bool) -> None:
+    """Сообщить владельцу, что модель не загрузилась, и дать выбор действий."""
+    error = html.escape(str(error or "unknown"))[:500]
+    if lang == "ru":
+        text = (
+            "⚠️ <b>Не удалось загрузить Kairos</b> (локальная транскрибация через GPU).\n\n"
+            f"<code>{error}</code>\n\n"
+            "Бот запущен и работает, но голосовые не расшифровываются."
+        )
+        if auto_disabled:
+            text += "\n\nАвтоповтор отключён: две неудачи подряд."
+        text += "\n\nЧто делаем?"
+    else:
+        text = (
+            "⚠️ <b>Failed to load Kairos</b> (local GPU transcription).\n\n"
+            f"<code>{error}</code>\n\n"
+            "The bot is running, but voice messages are not transcribed."
+        )
+        if auto_disabled:
+            text += "\n\nAuto-retry disabled after two failures in a row."
+        text += "\n\nWhat should we do?"
+
+    try:
+        await bot.send_message(
+            ADMIN_ID, text, parse_mode="HTML", reply_markup=_stt_failure_keyboard(lang)
+        )
+    except Exception as e:
+        logger.warning("[STT] Не удалось отправить сообщение о сбое: %s", e)
+
+
 
 
 
@@ -100,6 +149,12 @@ async def nightly_restart() -> None:
     """
     if not NIGHTLY_RESTART_AT:
         logger.info("[Restart] Ночной перезапуск выключен (NIGHTLY_RESTART_AT пуст)")
+        return
+
+    if not stt.enabled:
+        # Перезапуск был нужен из-за утечки видеопамяти Kairos. Без локальной
+        # транскрибации GPU-модель не грузится — перезапускать нечего.
+        logger.info("[Restart] Ночной перезапуск не нужен: локальная транскрибация выключена")
         return
 
     while True:
@@ -200,6 +255,40 @@ async def main_bot() -> None:
     dp["cleaner"] = cleaner
     await cleaner.ensure_schema()
 
+    # ---------------- Локальная транскрибация (Kairos на GPU) ----------------
+    # Выбор из админки (БД) важнее значения .env. Модель грузится только при
+    # включённом флаге; при выключенном Kairos и CUDA-контекст не поднимаются.
+    db_settings = DBSettings()
+    dp["db_settings"] = db_settings
+
+    stt_enabled = await db_settings.get_bool("stt_enabled", STT_ENABLED)
+    stt.configure(stt_enabled)
+
+    stt_load_failed = False
+    stt_auto_disabled = False
+
+    if stt_enabled:
+        logger.info("[STT] Локальная транскрибация включена — загружаю Kairos")
+        if await stt.load():
+            await db_settings.set("stt_load_fails", 0)
+        else:
+            stt_load_failed = True
+            stt_enabled = False
+            stt.configure(False)
+            fails = await db_settings.get_int("stt_load_fails", 0) + 1
+            await db_settings.set("stt_load_fails", fails)
+            if fails >= 2:
+                stt_auto_disabled = True
+                await db_settings.set("stt_enabled", 0)
+                await db_settings.set("stt_load_fails", 0)
+            await db_settings.set("stt_notice_pending", 0)
+    else:
+        logger.info("[STT] Локальная транскрибация выключена — Kairos не загружаю")
+
+    # Без локальной расшифровки GPU нужна только эмбеддингам. Считаем их на
+    # CPU, чтобы видеопамять оставалась свободной для других задач.
+    embedder.set_force_cpu(not stt_enabled)
+
     # Модуль бэкапа БД: pg_dump в jumis/backups, ротация, системный крон 04:30
     backups = Backups(
         db_tasks=db_tasks,
@@ -254,6 +343,24 @@ async def main_bot() -> None:
 
     # Внутренний язык владельца (ru/en) — подписи кнопок и стартовое приветствие
     lang_admin = await get_admin_lang(db_users)
+
+    # Сбой загрузки Kairos: бот уже поднят, но голосовых нет — сообщаем и
+    # даём выбрать «повторить» или «оставить выключенной».
+    if stt_load_failed:
+        await notify_stt_failure(
+            dp.bot, lang_admin, stt.load_error or "unknown", stt_auto_disabled
+        )
+    elif stt.enabled and await db_settings.get_bool("stt_notice_pending", False):
+        text = (
+            "✅ Транскрибация через GPU включена: модель загружена."
+            if lang_admin == "ru"
+            else "✅ GPU transcription is on: model loaded."
+        )
+        try:
+            await dp.bot.send_message(ADMIN_ID, text)
+        except Exception as e:
+            logger.warning("[STT] Не удалось отправить подтверждение: %s", e)
+        await db_settings.set("stt_notice_pending", 0)
 
     # Уведомления о состоянии userbot: одно сообщение на смену состояния
     # (нет сессии / Telegram отозвал / файл занят) и напоминание раз в сутки,

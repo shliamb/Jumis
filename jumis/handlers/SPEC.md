@@ -7,12 +7,13 @@ Aiogram-слой Telegram-бота (второй интерфейс, рядом 
 - `start.py` — `/start`: проверка прав, защита от ботов, регистрация единственного админа.
 - `admin.py` — `/admin` и сервисные команды: логи, модели, рестарт, создание/удаление таблиц, JSON-бэкап и импорт; в меню первой строкой — состояние юзербота.
 - `login.py` — вход в Telegram для userbot: `/login`, кнопки «по QR» / «по коду», шаги телефона, кода и пароля 2FA; код и пароль удаляются из чата сразу после прочтения.
+- `stt.py` — `/stt`: статус локальной транскрибации и кнопки «Включить» / «Выключить» с подтверждением; флаг хранится в БД (`settings`), переключение перезапускает процесс.
 - `get_message.py` — fallback-роутер: любое разрешённое сообщение уходит в `JumisAgent`.
 - `options.py` — callback-роутер кнопок-вариантов `ask_options` (`opt:<token>`): выбор становится следующим сообщением агента.
 - `inbox.py` — callback-роутер кнопки «Очистить» под виджетом входящих (`inbox:clear`): снимает очередь и удаляет виджет **без запуска агента**.
 - `cleaner.py` — обслуживание истории: `/cleanup` (предпросмотр + кнопка «Удалить»), `/cleanup_run`, `/digest_now`, `/digests`.
 - `backup.py` — бэкап БД: `/backup` (список + кнопка «Сделать копию»), `/backup_now`, `/backups`.
-- `common.py` — `typing()` и `rights_verification()`.
+- `common.py` — `typing()`, `rights_verification()`, `delayed_restart()` (общий перезапуск для `/reset` и `/stt`).
 - `dispatcher.py` — общий `Dispatcher`; `__init__.py` — порядок роутеров.
 
 - `/rss` — мировые новости: список фидов со статусом и inline-кнопки `rss:digest` / `rss:check` / `rss:edit` (модуль `rss`).
@@ -23,7 +24,7 @@ Aiogram-слой Telegram-бота (второй интерфейс, рядом 
 - `aiogram.types.CallbackQuery` с `data = "opt:<token>"` — нажатие на вариант ответа `ask_options`.
 - `aiogram.types.CallbackQuery` с `data = "inbox:clear"` — нажатие кнопки «Очистить» под виджетом входящих (кнопку рисует `JumisAgent._inbox_keyboard`).
 - Внедряемые зависимости: `db_users`, `llm`, `json_back`, `jumis_agent`, `bot` (из `dp` workflow data).
-- Команды: `/start`, `/admin`, `/login`, `/login_cancel`, `/logs`, `/dLogs`, `/reset`, `/uplLLM`, `/getMod`, `/setMod`, `/crTabDb`, `/dowjson`, `/up_users_cat`, `/up_facts_cat`, `/up_users`, `/up_facts`, `/up_messages`, `/up_tasks`, `/allDel`, `/cancel`, `/cleanup`, `/cleanup_run`, `/digest_now`, `/digests`, `/backup`, `/backup_now`, `/backups`.
+- Команды: `/start`, `/admin`, `/login`, `/login_cancel`, `/logs`, `/dLogs`, `/reset`, `/uplLLM`, `/getMod`, `/setMod`, `/crTabDb`, `/dowjson`, `/up_users_cat`, `/up_facts_cat`, `/up_users`, `/up_facts`, `/up_messages`, `/up_tasks`, `/allDel`, `/cancel`, `/cleanup`, `/cleanup_run`, `/digest_now`, `/digests`, `/backup`, `/backup_now`, `/backups`, `/stt`.
 - Внедряемые зависимости `cleaner` (из `dp["cleaner"]`) и `backups` (из `dp["backups"]`).
 - `CallbackQuery` `data = "clean:run"` / `"clean:cancel"` — подтверждение уборки.
 - Для импорта — прикреплённый `.json` файл.
@@ -35,6 +36,9 @@ Aiogram-слой Telegram-бота (второй интерфейс, рядом 
 - `CallbackQuery` `data = "login:start"` / `"login:qr"` / `"login:code"` / `"login:sms"` / `"login:status"` / `"login:cancel"` — мастер входа в Telegram; кнопку `login:start` рисует и уведомление `telethoner.notify`.
 - `F.text` в состояниях FSM `LoginStates.phone` / `.code` / `.password` — номер телефона, код из Telegram/SMS, пароль 2FA; слово «отмена»/«cancel» работает как отмена.
 - Внедряемая зависимость `mytelethon` (из `dp["mytelethon"]`): `health()`, `whoami()`, `auth.start_qr()/wait_qr()/send_code()/verify_code()/verify_password()/cancel()`.
+
+- `CallbackQuery` `data = "stt:enable"` / `"stt:enable_yes"` / `"stt:disable"` / `"stt:disable_yes"` / `"stt:retry"` / `"stt:off"` / `"stt:refresh"` / `"stt:cancel"` — кнопки `/stt` и сообщения о сбое загрузки Kairos.
+- Настройка в БД `settings.stt_enabled` (0/1) читается в `run_bot`; `.env STT_ENABLED` — только значение по умолчанию.
 
 ## Выходные данные
 
@@ -61,9 +65,13 @@ Aiogram-слой Telegram-бота (второй интерфейс, рядом 
 - Сообщения с кодом и паролем удаляются из чата сразу после прочтения; после успешного входа бот пишет, кто подключён.
 - `/admin`: в шапке меню строка состояния юзербота (`state_label`: работает / нет сессии / отозвана / нет ключей / нет связи / файл занят).
 
+- `/stt`: статус (включена/выключена, загружена ли модель, доступен ли GPU в контейнере) + кнопки «🎙 Включить» / «⏹ Выключить» / «🔄 Обновить».
+- Включение: подтверждение «Jumis перезапустится и загрузит модель» → запись `settings.stt_enabled=1`, `stt_notice_pending=1` → перезапуск; при успехе после старта приходит «✅ Транскрибация через GPU включена».
+- Выключение: подтверждение → `settings.stt_enabled=0` → перезапуск без загрузки модели, видеопамять освобождается.
+
 ## Логика (Вариации)
 
-1. Порядок роутеров: `start` → `admin` → `options` → `inbox` → `cleaner` → `backup` → `rss` → `login` → `get_message`; первый совпавший обрабатывает событие. `rss` стоит до fallback-роутера, иначе текст нового списка фидов улетел бы в агента; `login` — по той же причине (телефон, код и пароль 2FA не должны попасть в агента).
+1. Порядок роутеров: `start` → `admin` → `options` → `inbox` → `cleaner` → `backup` → `rss` → `login` → `stt` → `get_message`; первый совпавший обрабатывает событие. `rss` и `stt` стоят до fallback-роутера, иначе их команды улетели бы в агента; `login` — по той же причине (телефон, код и пароль 2FA не должны попасть в агента).
 1a. `/rss` и `rss:*`: проверка `rights_verification` для команды, `from_user.id == ADMIN_ID` для кнопок (иначе alert «Нет доступа»). `rss:edit` ставит FSM `RssStates.waiting_list`; обработчик текста проверяет `ADMIN_ID`, сразу снимает состояние и работает только с текстом. Тост «Собираю сводку...» показывается до начала работы, потому что сбор занимает секунды.
 2. `rights_verification`: только `message.chat.type == "private"` и `user_id == ADMIN_ID`; иначе отказ (ru/en) и запись в лог.
 3. `/start`: `typing` → права → отказ ботам → `db_users.chek_tg_id` (INSERT ... ON CONFLICT) → сообщение «уже зарегистрирован» или создание записи `is_admin=True`; факт регистрации пишется в лог.
@@ -86,6 +94,10 @@ Aiogram-слой Telegram-бота (второй интерфейс, рядом 
 19. `login:code`: `LoginStates.phone` → `auth.send_code(номер)` (номер спрашивается каждый раз: в БД он лежит не всегда и может быть другим) → `LoginStates.code` с текстом «где искать код» по типу доставки → `login:sms` повторяет запрос с `force_sms=True` → `LoginStates.password` при 2FA. Нормализация номера — в машине (`+7900…`, ведущая `8` → `+7`).
 20. Чувствительное: сообщение с кодом и паролем удаляется (`message.delete()`) сразу после прочтения, до любого следующего сообщения; в лог не пишутся ни номер, ни код, ни пароль. Владелец всегда видит, куда Telegram отправил код («в приложение», «SMS», «звонок»).
 21. `login:status` перепроверяет сессию (`auth.check(ignore_flow=True)`) — полезно, если вход сделали снаружи через `create_session.py`.
+
+22. `/stt` и `stt:*`: проверка `rights_verification` для команды и `from_user.id == ADMIN_ID` для кнопок. Статус берётся из процесса (`stt.enabled`, `stt.is_loaded()`) и `torch.cuda.is_available()`. Включение: если CUDA недоступна — alert «GPU недоступен в контейнере»; иначе подтверждение → `settings.stt_enabled=1`, `stt_load_fails=0`, `stt_notice_pending=1` → `delayed_restart(bot)`. Выключение: подтверждение → `settings.stt_enabled=0` → `delayed_restart(bot)` (модель не грузится). После сбоя загрузки кнопки «Повторить» (`stt:retry`, ставит флаг и перезапускает) и «Оставить выключенной» (`stt:off`, снимает флаг без перезапуска).
+
+23. Наличие GPU для `/stt` проверяется без инициализации CUDA: `stt.is_loaded()` или наличие `/dev/nvidia0`/`/dev/nvidiactl` (Docker пробрасывает устройства). `torch.cuda.is_available()` не вызывается, иначе при выключенной транскрибации контекст занял бы видеопамять просто от открытия меню.
 
 ## Обработка ошибок
 
@@ -110,3 +122,5 @@ Aiogram-слой Telegram-бота (второй интерфейс, рядом 
 - `TelegramBadRequest` при правке сообщения мастера (в т.ч. `message is not modified`, когда цикл переписывает то же самое) — не ошибка: сообщение просто не меняется; если правка невозможна, отправляется новое.
 - Падение QR-цикла пишет traceback в лог и возвращает меню; задача в любом случае снимается из `_qr_tasks` в `finally`.
 - После перезапуска бота незавершённый вход теряется (номер и `phone_code_hash` живут в памяти) — `/login` начинается с шага номера.
+
+- `stt:*`: GPU недоступен → alert и никаких изменений; ошибка записи в `settings` → лог, действие всё равно завершается (настройка не переживёт перезапуск, но и не роняет бота); `TelegramBadRequest` при правке сообщения → отправляется новое.

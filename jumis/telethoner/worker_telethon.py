@@ -8,6 +8,7 @@ from telethon import TelegramClient, events, types, utils
 
 from config import API_HASH, API_ID, PATH_SESSION, TELETHON_CATCH_UP
 from logs.set_logger import logger
+from stt_sense import stt
 from telethoner.auth import (
     NEEDS_LOGIN,
     WAITING_STATES,
@@ -15,6 +16,7 @@ from telethoner.auth import (
     TelethonAuth,
     classify_error,
 )
+from telethoner.typing_sim import simulate_typing
 
 
 class myTelethon:
@@ -160,8 +162,13 @@ class myTelethon:
 
             # Если сообщение содержит голосовое или аудио
             if event.message.voice or event.message.audio:
-                # Telethon скачивает файл ПРЯМО В ОПЕРАТИВКУ
-                audio_bytes = await event.message.download_media(file=bytes)
+                if stt.enabled:
+                    # Telethon скачивает файл ПРЯМО В ОПЕРАТИВКУ
+                    audio_bytes = await event.message.download_media(file=bytes)
+                else:
+                    # Локальная расшифровка выключена — не тратим трафик и
+                    # память на аудио, которого всё равно некому слушать.
+                    logger.info("[STT] Транскрибация выключена — аудио не скачиваю")
 
             return {
                 "msg_type": msg_type,
@@ -506,12 +513,26 @@ class myTelethon:
             return "Error: no ID or Username provided"
 
         try:
+            entity = await self.client.get_entity(target)
+
+            # Имитация набора — только в личных чатах с людьми: в группах,
+            # каналах, ботах и «Избранном» индикатор либо бессмыслен, либо
+            # не нужен. Ошибка имитации не должна мешать отправке.
+            if (
+                isinstance(entity, types.User)
+                and not getattr(entity, "bot", False)
+                and not getattr(entity, "is_self", False)
+            ):
+                try:
+                    await simulate_typing(self.client, entity, message_text)
+                except Exception as e:
+                    logger.warning("Typing simulation failed (%s): %s", target, e)
+
             # Умно нарезаем текст, если он превышает лимит MTProto
             chunks = self._split_text_smart(message_text, max_length=4000)
             for chunk in chunks:
                 await self.client.send_message(target, chunk)
 
-            entity = await self.client.get_entity(target)
             return utils.get_peer_id(entity) # int/-int - пользолватель/канал
                     
         except Exception as e:

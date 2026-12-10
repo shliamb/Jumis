@@ -7,6 +7,9 @@ Userbot-слой на Telethon (работа от имени владельца)
 - ловит личные входящие/исходящие сообщения и реакции владельца;
 - нормализует события в `task_payload` для `IngestionWorker`;
 - отправляет сообщения собеседникам/каналам по `telegram_id` или `username`;
+- перед отправкой личного сообщения показывает собеседнику «печатает…»: 1–3 случайные
+  серии с паузами, случайная скорость и потолок 45 с; только личные чаты с людьми,
+  боты/группы/каналы/«Избранное» не затрагиваются;
 - **сам управляет сессией**: проверяет, что ключ жив, и, если нужно, проводит вход
   (QR → код → пароль 2FA) кнопками в боте через `/login`;
 - сообщает владельцу в aiogram-бот о смене состояния сессии и напоминает раз в сутки,
@@ -20,56 +23,28 @@ Userbot-слой на Telethon (работа от имени владельца)
 
 ## Входные данные
 
-- Telethon-события `NewMessage` и `MessageEdited` (только личные чаты).
-- Сессия по `config.PATH_SESSION` (по умолчанию `<корень>/session_jumis.session`,
-  переопределяется `SESSION_PATH` из окружения), `API_ID`, `API_HASH` из `.env`.
-- `send_message(message_text, telegram_id, username)`.
-- Шаги входа из `handlers/login.py`: `auth.start_qr()`, `auth.wait_qr(timeout)`,
-  `auth.send_code(phone, force_sms)`, `auth.verify_code(code)`,
-  `auth.verify_password(password)`, `auth.cancel()`.
-- `config.TELETHON_CATCH_UP` — догонять ли пропущенные апдейты (по умолчанию `False`).
-- Прокси не используется: подключение прямое.
+- События Telethon `NewMessage` (личные чаты) и `MessageEdited` (реакции).
+- `queue_messages` (`asyncio.Queue`) — выходной конвейер; `queue_new_mess` — виджет (не здесь).
+- Зависимости: `stt.enabled` (скачивать ли аудио голосовых/аудио), `API_ID`/`API_HASH`, файл сессии, `ADMIN_ID`.
 
 ## Выходные данные
 
-- В `queue_messages` кладётся `{"user": user_payload, "message": message_payload}`.
-  - `user`: `tg_id`, `username`, `first_name`, `last_name`, `full_name`, `phone`, `lang_code`, флаги `is_premium/is_verified/is_scam/is_fake/is_restricted/is_mutual_contact`.
-  - `message`: `tg_msg_id`, `chat_id`, `is_outgoing`, `content`, `created_at` (naive), `msg_type`, `media_file_id`, `media_name`, для voice/audio — `audio_bytes`.
-- `send_message` → `peer_id` (int; отрицательный для канала) или строка с текстом ошибки.
-- `health()` → `{"state": AuthState, "detail": str, "me_id": int | None}`;
-  `whoami()` → `{"id", "name", "username"}` (пусто, если вход не выполнен).
+- Элементы `queue_messages`: `{"user": {...}, "message": {...}}`.
+  - `user`: `tg_id`, `username` (lower), `first_name`, `last_name`, `full_name`, `phone`, `lang_code`, флаги (`is_premium`, `is_verified`, `is_scam`, `is_fake`, `is_restricted`, `is_mutual_contact`).
+  - `message`: `tg_msg_id`, `chat_id`, `is_outgoing`, `content`, `created_at` (naive), `msg_type`, `media_file_id`, `media_name`, аудио — `audio_bytes` только при включённом STT (иначе не скачивается).
 - `take_bot_voice(duration, wait)` → объект `Message` из кэша голосовых бот-чата или `None`;
-  кэш — до 10 сообщений, TTL 10 минут, подбор по длительности (±1 с). Сам юзербот байты
-  не качает и в `queue_messages` эти сообщения не кладёт.
-- Состояние сессии (`AuthState`): `ok`, `not_configured`, `no_session`, `revoked`,
-  `waiting_qr`, `waiting_code`, `waiting_password`, `offline`, `locked`, `error`.
-- Уведомления владельцу через `telethoner.notify.UserbotNotifier`: одно сообщение на
-  смену состояния (`no_session`, `revoked`, `not_configured`, `locked`, `error`)
-  и напоминание раз в 24 ч, пока состояние не `ok`/`waiting_*`.
-- Файл сессии `session_jumis.session` (создаётся/обновляется Telethon).
+  `whoami()` → `{id, name, username}`; `health()` → состояние сессии.
 
 ## Логика (Вариации)
 
-1. `NewMessage`: отбрасываются не-private чаты и боты; для входящих — `scam`/`fake`; собирается `user_payload`; `detect_media_info` определяет тип (`photo`, `voice`, `audio`, `video`, `sticker`, `document`, `contact`, `location`, `poll`, `other_media`) и качает voice/audio в RAM.
-2. Дата события конвертируется в `TIME_ZONE` и очищается от tzinfo (`to_app_tz_naive`), иначе берётся `get_now_datetime()`.
-3. `MessageEdited` с реакциями: если реакцию поставил владелец — синтетическое сообщение `msg_type="reaction"`, `content="Реакция: <emoji>"`, `tg_msg_id = -timestamp_ms`, `direction` определит ingest по `sender_id == ADMIN_ID`.
-4. `_ensure_client`: ровно один клиент на процесс — создаётся при первом обращении, потом переиспользуется; путь `PATH_SESSION`, `catch_up=TELETHON_CATCH_UP`; без `API_ID`/`API_HASH` падает (машина входа до этого не дойдёт и сообщит `not_configured`); обработчики (`_register_handlers`) навешиваются один раз.
-5. `run`: `auth.check()` → если `ok`, то `run_until_disconnected()`; если `no_session`/`revoked`/`not_configured` или `waiting_*` — ждём `auth.ready` до 300 с и перепроверяем (так подхватывается вход, сделанный снаружи через `create_session.py`); прочие не-`ok` (сеть, занятый файл) — пауза 5 с и повтор. `client.start()` не используется никогда: он спрашивает телефон через `input()`, а в боте нет терминала.
-6. `TelethonAuth.check`: `get_me()` реальным запросом; при ответе — `ok` и `me_id`; иначе смотрим `client.session.auth_key`: ключа нет → `no_session` (первая настройка), ключ есть → `revoked` (Telegram отозвал). Причина важна для текста владельцу.
-7. QR-вход: `start_qr()` → `tg://login?token=…` (кнопка-ссылка в боте), состояние `waiting_qr`; `wait_qr(timeout≈18)` → `ok` / `timeout` (токен истёк, бот берёт новый) / `password` / `flood` / `error`. 2FA после QR: `wait` бросает `SessionPasswordNeededError`, пароль добирается `verify_password`.
-8. Вход по коду: `send_code(phone, force_sms)` нормализует номер (`+7900…`, ведущая `8` → `+7`), сохраняет `phone_code_hash` и тип доставки (`app`/`sms`/`call`/`flash`/`missed`/`email`/`fragment`) — бот говорит, где искать код; `verify_code` передаёт hash явно (переживает пересоздание клиента) и режет всё, кроме цифр.
-9. 2FA: `verify_password` вызывает `sign_in(password=…)`; пароль нигде не сохраняется и не логируется.
-10. Успех любого входа — `_finish`: `me_id`, сброс потока, `ready.set()`, состояние `ok`; `run()` тут же начинает слушать.
-11. `cancel()` — сброс потока и перепроверка состояния; `check(ignore_flow=True)` не отвечает `waiting_*`, чтобы статус в `/admin` был настоящим.
-12. `send_message`: текст режется на куски ≤4000 по абзацу/строке/пробелу, отправляется по `telegram_id or username`; возвращается `utils.get_peer_id(entity)`. Если состояние не `ok` — строка `❌ Error: … state: X … /login` (агент видит причину, а не сырой `AUTH_KEY_UNREGISTERED`).
-13. `health()`/`whoami()` — для `/admin`, мастера входа и сообщения «кто подключён».
-14. `create_session.py` — резервный вход из терминала, тот же `PATH_SESSION`; запускать только при остановленном боте (два писателя в один файл Telethon не переживёт).
-
-### Медиа и подпись (известная проблема, Roadmap P0)
-
-`content = event.raw_text` для медиа уже содержит подпись (caption), а `detect_media_info` корректно определяет тип (`photo`, `video`, `document`, …). На этом уровне ничего не теряется: подпись уходит в `queue_messages`.
-
-Теряется дальше — в `ingest`, который сохраняет в БД только `text`/`voice`; см. подробный разбор и варианты в [SPEC ingest](../ingest/SPEC.md). Здесь при исправлении понадобится только прокидывать подпись в бот-чат и, при необходимости, поддержать правку подписи (`MessageEdited`), которая сейчас игнорируется.
+1. `_ensure_client`: один клиент на процесс, создаётся при первом обращении, подключается и регистрирует обработчики; второй клиент на тот же файл сессии не создаётся (sqlite-lock / `AuthKeyDuplicated`).
+2. `NewMessage`: не-private чаты отбрасываются; бот-чаты в общую обработку не идут, но исходящее голосовое владельца кэшируется (`_bot_voices`, TTL 600 с, до 10 штук) для `take_bot_voice`; входящие с `scam`/`fake` игнорируются.
+3. Для обычного сообщения собирается `user_payload` (включая флаги аккаунта), `detect_media_info` определяет тип (`photo`, `voice`, `audio`, `video`, `sticker`, `document`, `contact`, `location`, `poll`, `other_media`). Для voice/audio аудио скачивается в RAM **только при `stt.enabled`**: при выключенной локальной транскрибации трафик и память не тратятся, а в ingest уходит заглушка. Дата переводится в настенное время приложения, `content` берётся из `event.raw_text` (для медиа это подпись), payload уходит в `queue_messages`.
+4. `MessageEdited`: реакции владельца превращаются в синтетические сообщения (`msg_type = reaction`, `tg_msg_id = -timestamp`), реакции собеседника игнорируются.
+5. `take_bot_voice(duration, wait)`: ждёт в кэше голосовое нужной длительности (±1 с) и нужного бота; `download_media` выполняет уже агент, кэш хранит только объект `Message`.
+6. `run()`: цикл `auth.check()`; при `no_session`/`revoked`/ожидании входа — ждёт событие `auth.ready` (до 300 с) и перепроверяет; при `OK` — `run_until_disconnected()`; при сбое классифицирует ошибку (`offline`/`locked`/…), отключается и повторяет через 5 с.
+7. `send_message`: проверяет состояние сессии, чистит `@` у username, разрешает entity. Для личного чата с человеком (не бот, не self, не группа/канал) сначала `typing_sim.simulate_typing`: стартовая пауза 1–4 с, затем 1–3 серии «печатает» с видимыми паузами (скорость 4–7 симв/с, потолок 45 с, «печатает» обновляется каждые 4 с, на выходе из серии шлётся отмена). Сбой имитации логируется и не мешает отправке. Затем текст режется по абзацам/предложениям (≤4000) и уходит; возвращает id чата или строку ошибки. Текст сообщения не меняется — имитация только индикатор.
+8. `health()`, `whoami()`, `on_state_change`: уведомления владельцу о смене состояния сессии и напоминание раз в сутки, пока вход не восстановлен (см. `notify.py`).
 
 ## Docker Compose (обязательно учитывать)
 
@@ -99,6 +74,7 @@ Userbot-слой на Telethon (работа от имени владельца)
 - `client.start()` со `stdin` больше не используется — именно он давал `EOFError`, лог «connection lost» каждые 5 с и мёртвый userbot при живом aiogram.
 - `get_me()` у Telethon глотает `UnauthorizedError` и отдаёт `None`; `no_session` и `revoked` различаются по `client.session.auth_key`, иначе владелец не поймёт, первая это настройка или повторное подтверждение.
 - `send_code`: `PhoneNumberInvalid` → `invalid_phone`, `PhoneNumberUnoccupied` → `no_account`, `PhoneNumberBanned` → `banned`, `FloodWait` → `flood` с `seconds`; остальное — `error` с кодом состояния.
+- Имитация «печатает» — необязательный индикатор: ошибка `setTyping` (флуд, обрыв, неразрешённый peer) логируется как warning, сообщение всё равно уходит; задержка имитации ограничена 45 с и не является таймаутом отправки.
 - `verify_code`: `PhoneCodeInvalid`/`Empty` → `invalid_code` (бот даёт 3 попытки), `PhoneCodeExpired`/`HashEmpty` → `expired_code` (кнопка «прислать ещё»), `SessionPasswordNeeded` → `password`.
 - `verify_password`: `PasswordHashInvalid` → `wrong_password` (3 попытки), `FloodWait` → `flood`.
 - Перезапуск бота посреди входа теряет `phone_code_hash` (он в памяти) — вход начинается заново с номера; это ожидаемо.

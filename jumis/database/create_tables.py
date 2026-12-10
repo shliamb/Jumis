@@ -18,6 +18,18 @@ CREATE INDEX IF NOT EXISTS idx_messages_embedding
     ON messages USING hnsw (embedding vector_cosine_ops);
 """
 
+# Системные настройки, которые меняются из админки и переживают перезапуск
+# (сейчас — включена ли локальная транскрибация голосовых).
+SQL_SETTINGS = (
+    """
+    CREATE TABLE IF NOT EXISTS settings (
+        key VARCHAR(64) PRIMARY KEY,
+        value TEXT,
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+    )
+    """,
+)
+
 # Дайджесты старой истории (модуль cleaner). Рабочие таблицы не меняются —
 # это единственная НОВАЯ таблица, и она объявлена здесь, вместе с остальными.
 SQL_CHAT_DIGESTS = (
@@ -89,24 +101,28 @@ SQL_RSS = (
 #   memories.memory_status      — 'live' участвует в поиске и рендере,
 #                                 'superseded'/'archived' остаётся в базе, но
 #                                 не мешает (duбли не удаляем — данные не теряем);
-#   memories.superseded_by      — на какой факт заменён (след, а не удаление).
+#   memories.superseded_by      — на какой факт заменён (след, а не удаление);
+#   memories.is_core            — TRUE: факт всегда в system-промпте (внутри
+#                                 раздела in_prompt); FALSE: архив — карта,
+#                                 search_facts, подхват.
 SQL_MEMORY_PROMPT = (
     "ALTER TABLE facts_categories ADD COLUMN IF NOT EXISTS in_prompt BOOLEAN NOT NULL DEFAULT FALSE",
     "ALTER TABLE facts_categories ADD COLUMN IF NOT EXISTS prompt_order INT NOT NULL DEFAULT 0",
     "ALTER TABLE facts_categories ADD COLUMN IF NOT EXISTS prompt_title VARCHAR(80)",
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS memory_status VARCHAR(20) NOT NULL DEFAULT 'live'",
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS superseded_by BIGINT",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS is_core BOOLEAN NOT NULL DEFAULT FALSE",
     """
     CREATE INDEX IF NOT EXISTS idx_memories_live
         ON memories (category, id) WHERE memory_status = 'live'
     """,
     """
     INSERT INTO facts_categories (name, description, in_prompt, prompt_order, prompt_title) VALUES
-        ('rule', 'Behavior rules that always apply: prohibitions, order of actions, memory hygiene, clients.', TRUE, 10, 'RULES'),
+        ('rule', 'Conditional rules beyond the core: client situations, debts, rare cases.', TRUE, 10, 'RULES'),
         ('style_owner', 'How to answer the owner: length, tone, what to omit.', TRUE, 20, 'STYLE: OWNER'),
         ('style_client', 'How to write to clients and new contacts: address form, greeting, length.', TRUE, 30, 'STYLE: CLIENTS'),
         ('style_personal', 'How to write to family and close friends: address form, tone, shorthand.', TRUE, 40, 'STYLE: CLOSE PEOPLE'),
-        ('profile', 'Owner passport: address, schedule, prices, family, key people, debts.', TRUE, 50, 'OWNER — PASSPORT')
+        ('profile', 'Owner passport details beyond the core: prices, documents, history.', TRUE, 50, 'OWNER — PASSPORT')
     ON CONFLICT (name) DO NOTHING
     """,
 )
@@ -269,6 +285,10 @@ def create_tables_in_db():
             content TEXT NOT NULL,
             embedding VECTOR(768),
             
+            -- Ядро: факт всегда рендерится в системный промпт (разделы in_prompt).
+            -- FALSE — факт живёт в архиве: карта, search_facts, подхват.
+            is_core BOOLEAN NOT NULL DEFAULT FALSE,
+
             created_at TIMESTAMPTZ DEFAULT NOW(),
             updated_at TIMESTAMPTZ DEFAULT NOW()
         );
@@ -368,6 +388,10 @@ def create_tables_in_db():
         for statement in SQL_CHAT_DIGESTS:
             cursor.execute(statement)
 
+        # Системные настройки (включение локальной транскрибации и т.п.)
+        for statement in SQL_SETTINGS:
+            cursor.execute(statement)
+
         # Таблицы модуля мировых новостей: фиды и накопленные сводки
         for statement in SQL_RSS:
             cursor.execute(statement)
@@ -405,7 +429,8 @@ async def ensure_schema(db) -> bool:
     """
     Идемпотентно создаёт объекты, которых может не быть на живой базе:
     дайджесты истории, таблицы новостей (rss_feeds / rss_digests),
-    колонки и разделы памяти в промпте, векторный индекс истории.
+    системные настройки, колонки и разделы памяти в промпте, векторный
+    индекс истории.
 
     Нужен на старте бота: `create_tables_in_db()` синхронный и вызывается
     только командой `/crTabDb`, а работать чистке, новостям и поиску нужно сразу.
@@ -413,9 +438,11 @@ async def ensure_schema(db) -> bool:
     """
     ok = True
 
-    # Новые служебные таблицы: дайджесты истории, мировые новости, память в промпте.
+    # Новые служебные таблицы: дайджесты истории, мировые новости,
+    # системные настройки, память в промпте.
     for label, statements in (
         ("chat_digests", SQL_CHAT_DIGESTS),
+        ("settings", SQL_SETTINGS),
         ("rss", SQL_RSS),
         ("memory_prompt", SQL_MEMORY_PROMPT),
     ):
@@ -444,7 +471,7 @@ async def ensure_schema(db) -> bool:
         logger.warning("[Schema] Таблицы messages нет — индекс истории пропущен (создайте таблицы: /crTabDb)")
 
     if ok:
-        logger.info("[Schema] Схема служебных объектов готова: chat_digests + rss_feeds/rss_digests + память в промпте + idx_messages_embedding")
+        logger.info("[Schema] Схема служебных объектов готова: chat_digests + settings + rss_feeds/rss_digests + память в промпте + idx_messages_embedding")
     return ok
 
 

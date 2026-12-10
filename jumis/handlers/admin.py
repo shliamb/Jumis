@@ -1,9 +1,8 @@
 #! master/handler/admin.py
 import os
-import sys
 import json
 import asyncio
-from handlers.common import typing
+from handlers.common import typing, delayed_restart
 from logs.set_logger import logger, clear_logs
 from aiogram import Router, types, F
 from aiogram.filters import Command
@@ -11,7 +10,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.exceptions import TelegramRetryAfter, TelegramAPIError, TelegramBadRequest, ClientDecodeError
 # from aiogram.types import ReplyKeyboardRemove
-from config import DOWNLOAD, ADMIN_ID, PATH_LOGS, DOCKER
+from config import DOWNLOAD, ADMIN_ID, PATH_LOGS
 from database.create_tables import create_tables_in_db
 from database.deleted_tables_db import drop_all_tables_and_reset_schema
 from handlers.common import rights_verification
@@ -63,6 +62,9 @@ async def admin_menu(message: types.Message, mytelethon):
         "├ /reset — Перезапуск бота",
         "└ /uplLLM — Обновить LiteLLM",
         "",
+        "<b>🎙 ТРАНСКРИБАЦИЯ:</b>",
+        "└ /stt — Голосовые через GPU",
+        "",
         "<b>🧹 ЧИСТКА ИСТОРИИ:</b>",
         "├ /cleanup — Предпросмотр уборки",
         "├ /cleanup_run — Убрать сразу",
@@ -112,6 +114,9 @@ async def admin_menu(message: types.Message, mytelethon):
         "├ /reset — Restart bot",
         "└ /uplLLM — Update LiteLLM",
         "",
+        "<b>🎙 TRANSCRIPTION:</b>",
+        "└ /stt — Voice via GPU",
+        "",
         "<b>🧹 HISTORY MAINTENANCE:</b>",
         "├ /cleanup — Cleanup preview",
         "├ /cleanup_run — Clean now",
@@ -151,30 +156,6 @@ async def admin_menu(message: types.Message, mytelethon):
 
 
 
-async def _delayed_restart(bot):
-    """Фоновая процедура корректного завершения и перезапуска."""
-    # 1. Даем 1.5 секунды, чтобы хэндлер завершился и Telegram получил ответ 200 OK
-    await asyncio.sleep(1.5)
-    
-    # 2. Мягко закрываем HTTP-сессию бота
-    try:
-        await bot.session.close()
-    except Exception as e:
-        logger.warning(f"Ошибка при закрытии сессии бота: {e}")
-
-    # 3. Разделение веток перезапуска
-    if DOCKER:
-        # Не проверял, позже проверю.. пока на горячую все..
-        logger.info("🚀 [DOCKER RESTART]: Завершаем процесс sys.exit(0)...")
-        # В Docker с политикой restart: always / unless-stopped
-        # контейнер мгновенно пересоздастся в чистом окружении
-        sys.exit(0)
-    else:
-        logger.info("💻 [LOCAL RESTART]: Подменяем процесс через os.execv...")
-        # В VS Code подменяем процесс Python прямо в текущей консоли
-        os.execv(sys.executable, [sys.executable] + sys.argv)
-
-
 # RESET SYSTEM
 @router.message(Command("reset"))
 async def reset_system(message: types.Message, bot):
@@ -189,7 +170,7 @@ async def reset_system(message: types.Message, bot):
     await message.answer(text, parse_mode="Markdown")
 
     # Запускаем перезапуск асинхронно, чтобы не блокировать завершение хэндлера
-    asyncio.create_task(_delayed_restart(bot))
+    asyncio.create_task(delayed_restart(bot))
 
 
 # UPDATE LiteLLM & ML Stack via UV

@@ -2,12 +2,14 @@
 """
 Память как три слоя, а не одна куча фактов.
 
-1. Разделы (правила, стили, паспорт) — живут в `memories`, но помечены
-   в `facts_categories` как `in_prompt` и рендерятся в системный промпт
-   на КАЖДЫЙ запрос. Поэтому правка факта видна уже в следующем ответе.
-2. Карта памяти — генерируемое оглавление архива: полки и число фактов.
-3. Архив — обычный векторный поиск (`search_facts`), плюс «подхват»:
-   несколько фактов, возможно относящихся к входящему сообщению,
+1. Ядро (правила, стили, паспорт) — живёт в `memories`, но помечено
+   `is_core = TRUE` и рендерится в системный промпт на КАЖДЫЙ запрос.
+   Поэтому правка факта видна уже в следующем ответе. Ядро ограничено
+   по числу фактов: при переполнении инструмент отказывает, а не режет молча.
+2. Карта памяти — оглавление архива: полки и число НЕ-ядерных живых фактов
+   (включая условные факты разделов промпта).
+3. Архив — векторный поиск (`search_facts`), плюс «подхват»: несколько
+   не-ядерных фактов, возможно относящихся к входящему сообщению,
    подмешиваются в промпт без вызова инструментов.
 
 Дубли не удаляются, а помечаются (`memory_status = 'superseded'`):
@@ -28,11 +30,23 @@ DUP_SIMILARITY = 0.93
 DUP_LIMIT = 3
 
 # Подхват по входящему сообщению: выше порога — факт в промпт.
-# 0.85 откалиброван на живой базе: реальные попадания 0.85–0.88,
-# шум — 0.78–0.84. Ниже порога в промпт лезет случайная выборка.
+# 0.83 перекалиброван после перехода на «ядро + архив»: архивные факты
+# (правила-процедуры, детали паспорта) дают реальные попадания 0.83–0.88,
+# а старая граница 0.85 их пропускала. Шум начинается ниже 0.82.
 RECALL_TOP = 3
-RECALL_MIN_SIMILARITY = 0.85
+RECALL_MIN_SIMILARITY = 0.83
 MIN_FACT_CHARS = 20
+
+# Сколько фактов раздела может постоянно висеть в промпте (ядро).
+# Остальные живут в архиве: карта, search_facts, подхват.
+CORE_MAX = {
+    "rule": 12,
+    "profile": 10,
+    "style_owner": 8,
+    "style_client": 8,
+    "style_personal": 8,
+}
+DEFAULT_CORE_MAX = 8
 
 
 class Memory:
@@ -52,10 +66,21 @@ class Memory:
             for category in await self.db_memory.get_prompt_sections():
                 name = category.get("name")
                 facts = await self.db_memory.get_section_facts(name)
+                archive = await self.db_memory.count_archive_facts(name)
+
+                limit = CORE_MAX.get(name, DEFAULT_CORE_MAX)
+                if len(facts) > limit:
+                    # Сюда попадать не должны: инструмент обязан отказать раньше.
+                    logger.error(
+                        "[Memory] Ядро раздела '%s' переполнено: %d фактов при лимите %d",
+                        name, len(facts), limit,
+                    )
+
                 sections.append({
                     "name": name,
                     "title": category.get("prompt_title") or name,
                     "facts": facts,
+                    "archive": archive,
                 })
 
             blocks = [render.render_sections(sections)]
@@ -73,8 +98,9 @@ class Memory:
     async def recall(self, text: str) -> str:
         """Несколько фактов архива, возможно относящихся к тексту запроса.
 
-        Разделы исключены: они и так в промпте. Системные триггеры не трогаем —
-        это не вопросы владельца, подхватывать там нечего.
+        Ядро исключено: оно и так в промпте. Условные факты разделов
+        (`is_core = FALSE`) подхватываются наравне с полками. Системные
+        триггеры не трогаем — это не вопросы владельца.
         """
         clean = (text or "").strip()
         if len(clean) < 3 or clean.startswith("[SYSTEM TRIGGER"):
@@ -86,13 +112,42 @@ class Memory:
                 embedding=vector,
                 limit=RECALL_TOP,
                 min_similarity=RECALL_MIN_SIMILARITY,
-                include_sections=False,
+                exclude_core=True,
             )
             facts = [f for f in facts if len((f.get("content") or "").strip()) >= MIN_FACT_CHARS]
+            if facts:
+                top = float(facts[0].get("similarity") or 0)
+                logger.info("[Memory] Подхват: %d факт(ов), top=%.3f", len(facts), top)
             return render.render_recall(facts)
         except Exception as e:
             logger.error("[Memory] Подхват не сработал: %s", e, exc_info=True)
             return ""
+
+    # ------------------------------------------------------------ ядро
+    async def core_usage(self) -> dict[str, dict]:
+        """Сколько ядра занято в каждом разделе промпта: {name: {count, max}}."""
+        usage: dict[str, dict] = {}
+        for category in await self.db_memory.get_prompt_sections():
+            name = category.get("name")
+            facts = await self.db_memory.get_section_facts(name)
+            usage[name] = {
+                "count": len(facts),
+                "max": CORE_MAX.get(name, DEFAULT_CORE_MAX),
+            }
+        return usage
+
+    async def core_slot(self, category: str) -> dict:
+        """Свободно ли место в ядре раздела (для инструментов записи)."""
+        usage = await self.core_usage()
+        if category not in usage:
+            return {"ok": False, "reason": "not_a_prompt_section", "category": category}
+        slot = usage[category]
+        return {
+            "ok": slot["count"] < slot["max"],
+            "count": slot["count"],
+            "max": slot["max"],
+            "category": category,
+        }
 
     # ------------------------------------------------------------- поиск
     async def similar(

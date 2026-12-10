@@ -1,0 +1,18 @@
+# GPU-доступ для контейнера бота.
+#
+# Это НЕ резервация видеопамяти: Docker лишь разрешает контейнеру видеть
+# устройство. Память занимает только загрузка модели Kairos — она происходит,
+# когда включена локальная транскрибация (STT_ENABLED=1 или кнопка /stt).
+#
+# Файл не подхватывается автоматически: install.sh копирует его в
+# docker-compose.override.yml, который docker compose читает сам.
+# На хосте без NVIDIA этот файл не нужен (и compose с ним упадёт).
+services:
+  bot:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

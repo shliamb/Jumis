@@ -917,7 +917,13 @@ class JumisAgent:
         Bot API ограничен VOICE_API_TIMEOUT (10 с), а не 60: раньше три
         попытки давали три минуты тишины. Байты через MTProto качаются только
         при необходимости (см. SPEC jumis_agent и stt_sense).
+
+        При выключенной локальной транскрибации аудио не скачивается вообще.
         """
+        if not self.stt.enabled:
+            logger.info("[STT] Голосовое не обрабатываю: транскрибация выключена")
+            return None
+
         duration = getattr(getattr(message, "voice", None), "duration", None)
         bot_id = getattr(self.bot, "id", None)
 
@@ -967,6 +973,18 @@ class JumisAgent:
             message_text = None
 
             if message.content_type == "voice":
+                if not self.stt.enabled:
+                    ru_text = (
+                        "🔇 Локальная транскрибация выключена.\n"
+                        "Пришли текстом или включи её в админке: /stt"
+                    )
+                    en_text = (
+                        "🔇 Local transcription is off.\n"
+                        "Send text or enable it in the admin panel: /stt"
+                    )
+                    await message.answer(ru_text if self.admin_lang == "ru" else en_text)
+                    return
+
                 msg = await self.bot.send_message(self.admin_id, "🔧 STT: Transcription of audio...")
                 message_text = await self._voice_to_text(message)
                 await self.bot.delete_message(chat_id=self.admin_id, message_id=msg.message_id)

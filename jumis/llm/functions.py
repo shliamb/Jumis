@@ -188,12 +188,23 @@ async def background_vectorize_fact(fact_id: int, content: str, db_memory):
 
 
     
-async def write_fact(content: str, facts_category: str, tg_id: int = None, db_memory = None, memory = None) -> str:
+async def write_fact(
+    content: str,
+    facts_category: str,
+    tg_id: int = None,
+    is_core: bool = False,
+    db_memory=None,
+    memory=None,
+) -> str:
     """Сохраняет факт в БД, но сначала проверяет, нет ли уже похожего.
 
     Защита от лавины дублей: при сходстве выше порога факт НЕ пишется, а
     возвращается id существующего и указание править его через `update_fact`.
     Вектор считается один раз: и для проверки, и для записи.
+
+    is_core=True — факт попадает в ядро раздела (всегда в промпте). Ядро
+    ограничено по числу фактов: при переполнении инструмент отказывает и
+    просит сначала разжать одно правило через update_fact(is_core=false).
     """
     if not db_memory:
         return "Error: Memory service is not available."
@@ -202,6 +213,22 @@ async def write_fact(content: str, facts_category: str, tg_id: int = None, db_me
         clean_content = content.strip()
         if not clean_content:
             return "Error: Fact content cannot be empty."
+
+        # Ядро возможно только в разделах промпта.
+        core_flag = bool(is_core)
+        if core_flag:
+            if not memory:
+                return "Error: The 'is_core' flag requires the memory service."
+            prompt_sections = {
+                c.get("name") for c in (db_memory.fact_categories or [])
+                if c.get("in_prompt")
+            }
+            if facts_category not in prompt_sections:
+                return (
+                    f"Error: 'is_core' is only allowed for prompt sections "
+                    f"(rule, style_owner, style_client, style_personal, profile), "
+                    f"not for '{facts_category}'."
+                )
 
         # 1. Вектор: он нужен и для проверки дублей, и для самой записи.
         embedding = None
@@ -233,9 +260,26 @@ async def write_fact(content: str, facts_category: str, tg_id: int = None, db_me
                     f"If it is genuinely a new fact — add what makes it different and call write_fact again."
                 )
 
+        # Место в ядре проверяем после дублей: если факт уже есть, слот
+        # не нужен — агент просто обновит существующий (возможно, ядерный).
+        if core_flag:
+            slot = await memory.core_slot(facts_category)
+            if not slot.get("ok"):
+                logger.warning(
+                    "[write_fact] Ядро раздела '%s' полно: %d/%d",
+                    facts_category, slot.get("count"), slot.get("max"),
+                )
+                return (
+                    f"CORE FULL: section '{facts_category}' already holds "
+                    f"{slot.get('count')} of {slot.get('max')} core facts.\n"
+                    f"Move one fact to the archive first: update_fact(id=<id>, is_core=false), "
+                    f"then call write_fact again. Do not silently drop the new rule."
+                )
+
         fact_data = {
             "content": clean_content,
             "category": facts_category,
+            "is_core": core_flag,
         }
 
         # tg_id добавляем только если он валиден
@@ -372,10 +416,16 @@ async def update_fact(
     content: str = None, 
     facts_category: str = None, 
     tg_id: int = None,
+    is_core: bool = None,
     db_memory = None,
+    memory = None,
     **kwargs
 ) -> str:
-    """Обновление факта в таблице memories"""
+    """Обновление факта в таблице memories.
+
+    is_core — промоушен в ядро (всегда в промпте) или демоушен в архив.
+    Промоушен проверяет, что раздел — из промпта и что в ядре есть место.
+    """
 
     if not db_memory:
         return "Error: Memory service is not available."
@@ -386,6 +436,50 @@ async def update_fact(
         return "Error: 'id' parameter is required to identify the fact to update."
 
     update_fields = {}
+
+    # 1a. Ядро: проверяем раздел и лимит до любых изменений.
+    if facts_category is not None or is_core is not None:
+        rows = await db_memory.get_facts_by_ids([id])
+        if not rows:
+            return f"Error: Fact #{id} not found."
+        current = rows[0]
+        cur_category = current.get("category")
+        cur_core = bool(current.get("is_core"))
+        new_category = facts_category or cur_category
+        new_core = bool(is_core) if is_core is not None else cur_core
+
+        if new_core:
+            if not memory:
+                return "Error: The 'is_core' flag requires the memory service."
+            prompt_sections = {
+                c.get("name") for c in (db_memory.fact_categories or [])
+                if c.get("in_prompt")
+            }
+            if new_category not in prompt_sections:
+                if cur_core and is_core is None:
+                    return (
+                        f"Error: fact #{id} is core and cannot move to non-prompt section "
+                        f"'{new_category}'. Pass is_core=false to turn it into a regular archive fact."
+                    )
+                return (
+                    f"Error: 'is_core' is only allowed for prompt sections, "
+                    f"not for '{new_category}'. Move the fact to rule/profile/style_* first."
+                )
+            # Место проверяем только при реальном промоушене/переносе.
+            if (not cur_core) or (new_category != cur_category):
+                slot = await memory.core_slot(new_category)
+                if not slot.get("ok"):
+                    logger.warning(
+                        "[update_fact] Ядро раздела '%s' полно: %d/%d",
+                        new_category, slot.get("count"), slot.get("max"),
+                    )
+                    return (
+                        f"CORE FULL: section '{new_category}' already holds "
+                        f"{slot.get('count')} of {slot.get('max')} core facts. "
+                        f"Demote another fact with update_fact(id=<id>, is_core=false) first."
+                    )
+        elif cur_core and is_core is False:
+            logger.info("[update_fact] Факт #%s выведен из ядра в архив.", id)
 
     # 2. Собираем переданные явные параметры
     if content is not None and content.strip():
@@ -405,6 +499,9 @@ async def update_fact(
 
     if tg_id is not None:
         update_fields["tg_id"] = tg_id
+
+    if is_core is not None:
+        update_fields["is_core"] = bool(is_core)
 
     # 3. Дособираем доп. параметры из kwargs (если передали что-то ещё, фильтруя системные ключи)
     FORBIDDEN_KEYS = {"id", "embedding", "created_at"}
@@ -1745,7 +1842,13 @@ FUNCTIONS = {
     },
 
     "write_fact": {
-        "description": "Persists a key fact, user preference, or system rule into long-term memory for future context retrieval.",
+        "description": (
+            "Persists a key fact, user preference, or system rule into long-term memory. "
+            "Set is_core=true only for a permanent invariant that must always apply "
+            "(a hard prohibition, permission, baseline style); core lives in the system prompt "
+            "and is limited by count. Conditional procedures, prices, rare cases — is_core=false "
+            "(archive: memory map, search_facts, automatic recall)."
+        ),
         "function": write_fact,
         "schema": {
             "type": "object",
@@ -1762,6 +1865,14 @@ FUNCTIONS = {
                 "tg_id": {
                     "type": "integer", 
                     "description": "Target Telegram user ID. Omit if storing a global system instruction or personal rule for Jumis."
+                },
+                "is_core": {
+                    "type": "boolean",
+                    "description": (
+                        "true = always in the system prompt (only prompt sections: rule, profile, style_*). "
+                        "Use it only for invariants; if the section's core is full the tool refuses and asks "
+                        "to demote another fact first. Default false — archive."
+                    )
                 }
             },
             "required": ["content", "facts_category"]
@@ -1769,7 +1880,11 @@ FUNCTIONS = {
     },
 
     "update_fact": {
-        "description": "Updates an existing memory fact by its ID. Use this if you need to modify the fact's text, its facts_category, or reassign it to another user.",
+        "description": (
+            "Updates an existing memory fact by its ID: text, category, owner, or core flag. "
+            "Use is_core=true to promote an invariant into the system prompt, is_core=false to move "
+            "a fact into the archive (memory map, search_facts, recall)."
+        ),
         "function": update_fact,
         "schema": {
             "type": "object",
@@ -1790,6 +1905,13 @@ FUNCTIONS = {
                 "tg_id": {
                     "type": "integer", 
                     "description": "Telegram User ID. Omit or pass null if this fact becomes a global system rule."
+                },
+                "is_core": {
+                    "type": "boolean",
+                    "description": (
+                        "true = promote into the always-on core (only prompt sections, capped by count); "
+                        "false = move to the archive. Omit to keep the current tier."
+                    )
                 }
             },
             "required": ["id"]

@@ -264,11 +264,23 @@ class MemoryCleaner:
             if c.get("in_prompt")
         }
         group_categories = [f.get("category") or "fact" for f in facts]
+        sections_in_group = [c for c in group_categories if c in prompt_sections]
+        core_facts = [f for f in facts if f.get("is_core")]
+        is_core = bool(core_facts)
+
+        # Ядро сильнее категории: если хоть один факт группы был ядром,
+        # канон обязан остаться ядром и в разделе промпта — иначе merged
+        # факт молча выпадет из system-промпта.
+        if is_core:
+            core_categories = [f.get("category") or "fact" for f in core_facts]
+            counts: dict[str, int] = {}
+            for key in core_categories:
+                counts[key] = counts.get(key, 0) + 1
+            category = max(counts, key=counts.get)
         # Если в группе есть факт из раздела промпта (правила/стиль/паспорт),
         # канон остаётся в разделе: иначе строка выпадет из промпта в архив.
-        sections_in_group = [c for c in group_categories if c in prompt_sections]
-        if sections_in_group:
-            counts: dict[str, int] = {}
+        elif sections_in_group:
+            counts = {}
             for key in sections_in_group:
                 counts[key] = counts.get(key, 0) + 1
             category = max(counts, key=counts.get)
@@ -296,7 +308,7 @@ class MemoryCleaner:
             except Exception as e:
                 logger.error("[MemoryCleaner] Эмбеддинг канонического факта не получен: %s", e)
 
-        fact_data = {"content": content, "category": category}
+        fact_data = {"content": content, "category": category, "is_core": is_core}
         if embedding:
             fact_data["embedding"] = embedding
         new_id = await self.db_memory.add_fact(fact_data)
@@ -313,9 +325,27 @@ class MemoryCleaner:
 
     # --------------------------------------------------------- устаревшее
     async def _stale_facts(self) -> list[dict]:
-        """Живые факты с относительными датами, которым больше STALE_DAYS дней."""
+        """Живые факты с относительными датами, которым больше STALE_DAYS дней.
+
+        Ядро не архивируем: если правило ядра «гниёт» по датам, это сигнал
+        переписать его руками, а не молча выкинуть из промпта. Пишем warning.
+        """
         rows = await self.db_memory.fetch_relative_dated(STALE_DAYS)
-        return [r for r in rows if RELATIVE_TIME_RE.search(r.get("content") or "")]
+        stale, core_suspects = [], []
+        for row in rows:
+            if not RELATIVE_TIME_RE.search(row.get("content") or ""):
+                continue
+            if row.get("is_core"):
+                core_suspects.append(row)
+            else:
+                stale.append(row)
+
+        if core_suspects:
+            logger.warning(
+                "[MemoryCleaner] Ядро с относительными датами старше %d дней: %s — не архивирую, нужна ручная правка",
+                STALE_DAYS, [row.get("id") for row in core_suspects],
+            )
+        return stale
 
     async def _archive_stale(self) -> int:
         """Откладывает прошедшие события. Решение «событие или знание» принимает модель."""

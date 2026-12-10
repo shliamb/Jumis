@@ -17,7 +17,7 @@
 - Подключение: `HOST`, `PORT` (`DB_HOST`/`DB_PORT` из окружения; локально по умолчанию `localhost:15433`, в контейнере с host-сетью — `127.0.0.1:15433`, порт публикует сервис postgres), `USER_DB`, `PASSWORD_DB`, `DB_NAME`, `TIME_ZONE` (server timezone).
 - SQL-запросы и параметры (asyncpg `$1...$N`), в т.ч. векторы в виде строки `'[...]'` с кастом `::vector`.
 - Данные для вставки: dict с колонками таблиц (`users`, `messages`, `memories`, `scheduled_tasks`, `*_categories`).
-- Таблицы: `users_categories`, `users`, `messages`, `facts_categories`, `memories`, `llm_logs`, `scheduled_tasks`, `chat_digests`.
+- Таблицы: `users_categories`, `users`, `messages`, `facts_categories`, `memories`, `llm_logs`, `scheduled_tasks`, `chat_digests`, `settings`.
 - Ключи словарей для вставки/обновления (приходят в том числе из инструментов агента).
 
 - Таблицы `rss_feeds` (`url` unique, `title`, `note`, `active`, `last_ok_at`, `last_item_at`, `last_error`, `fail_count`, `created_at`) и `rss_digests` (`period_from`, `period_to`, `gist`, `body`, `items_count`, `feeds_used`, `feeds_failed`, `model`).
@@ -37,6 +37,8 @@
 - `DBRss`: `get_feeds(active_only)` / `count_feeds` / `add_feed` / `remove_feed` (id, точный url или фрагмент названия) / `replace_feeds` / `mark_ok(feed_id, last_item_at)` / `mark_fail(feed_id, error)`; `save_digest` → id / `latest_digest(younger_than_minutes, with_body)` / `get_digest` / `list_digests(days, query, limit, with_body)` / `count_digests`. `list_digests` без `with_body` не тянет полный текст.
 - `ensure_schema(db)` → bool: гоняет `SQL_CHAT_DIGESTS` и `SQL_RSS` (`rss_feeds`, `rss_digests` + индексы) через пул, затем индекс `idx_messages_embedding`.
 
+- `DBSettings`: `get(key, default)` / `set(key, value)` / `delete(key)` / `get_bool` / `get_int`; таблица `settings` создаётся `ensure_schema` (идемпотентно).
+
 ## Логика (Вариации)
 
 1. `Database.connect` создаёт пул asyncpg: `min_size=2`, `max_size=20`, `timeout=10` (установка соединения), `command_timeout=60` (запрос), `max_inactive_connection_lifetime=300`. Ожидание свободного соединения ограничено `pool.acquire(timeout=30)`. `_ensure_connected` переподключает лениво, но **не** после `close()` (флаг `_closed` → `RuntimeError`).
@@ -45,18 +47,20 @@
 4. `messages`: уникальность `(chat_id, tg_msg_id)`, `CHECK direction IN ('inbound_peer','outbound_owner')`, индексы по истории, отправителю и вектору.
 4a. `chat_digests` (модуль `cleaner`) объявлена здесь же — модули не создают таблиц в своих папках.
 4b. `rss_feeds` / `rss_digests` (модуль `rss`) объявлены здесь же: `url` уникален, `fail_count` копится при падениях и сбрасывается при успехе, индекс `idx_rss_digests_created` по `created_at DESC` (архив читается последними сверху). Сводки не перезаписываются — только `INSERT`.
-4c. Память в промпте (модуль `memory`) объявлена здесь же, в `SQL_MEMORY_PROMPT`: `facts_categories.in_prompt/prompt_order/prompt_title`, `memories.memory_status/superseded_by`, частичный индекс `idx_memories_live` и сид пяти разделов (`rule`, `style_owner`, `style_client`, `style_personal`, `profile`). Разделы добавляются `ON CONFLICT DO NOTHING` — повторный старт их не перезаписывает и не воскрешает отключённые вручную.
+4c. Память в промпте (модуль `memory`) объявлена здесь же, в `SQL_MEMORY_PROMPT`: `facts_categories.in_prompt/prompt_order/prompt_title`, `memories.memory_status/superseded_by/is_core`, частичный индекс `idx_memories_live` и сид пяти разделов (`rule`, `style_owner`, `style_client`, `style_personal`, `profile`). Разделы добавляются `ON CONFLICT DO NOTHING` — повторный старт их не перезаписывает и не воскрешает отключённые вручную.
 5. `users.search_users`: каскад — точный поиск по `username`/`tg_id` → векторный по `aliases_vector` (порог 0.75) → текстовый `ILIKE` по `username/full_name/aliases/comment`.
 6. `messages.search_similar_messages`: только `is_embedded = TRUE`, порог 0.75, опциональный фильтр `chat_id`.
-7. `memories.search_vectors`: порог 0.75, фильтры `tg_id`, `category`; **всегда** `memory_status = 'live'` (устаревшее в поиск не попадает), `include_sections=False` исключает разделы, которые и так в промпте (для подхвата).
+7. `memories.search_vectors`: порог 0.75, фильтры `tg_id`, `category`; **всегда** `memory_status = 'live'` (устаревшее в поиск не попадает), `exclude_core=True` убирает ядро — оно и так в промпте, а условные факты разделов искать нужно (для подхвата).
 7a. `find_similar_pairs`: self-join `a.id < b.id` по живым фактам с векторами, порог 0.93 по умолчанию, сортировка по близости. При 300–500 фактах это дешёвый запрос, HNSW для пар «a < b» не помогает.
 7b. `mark_superseded`: `UPDATE … SET memory_status, superseded_by, updated_at` по массиву id, уже отложенные не трогает. Ничего не удаляет: история остаётся в базе, её видит `get_all_facts` для бэкапа.
-8. `db_update_user`/`db_update_task`/`db_add_task`/`add_message`/`edit_fact`: динамический `SET`/`INSERT`, `updated_at = NOW()`, идентификатор по приоритету (`id` → `tg_id` → `username`). Имена колонок берутся **только** из белого списка (`USER_UPDATABLE_COLUMNS`, `TASK_COLUMNS` / `TASK_INSERT_COLUMNS`, `MESSAGE_COLUMNS`): неизвестный ключ отбрасывается с warning, инъекция в имени поля невозможна.
+8. `db_update_user`/`db_update_task`/`db_add_task`/`add_message`/`add_fact`/`edit_fact`: динамический `SET`/`INSERT`, `updated_at = NOW()`, идентификатор по приоритету (`id` → `tg_id` → `username`). Имена колонок берутся **только** из белого списка (`USER_UPDATABLE_COLUMNS`, `TASK_COLUMNS` / `TASK_INSERT_COLUMNS`, `MESSAGE_COLUMNS`, `MEMORY_WRITABLE_COLUMNS`); при UPDATE у памяти дополнительно запрещены `id/memory_status/superseded_by/created_at/updated_at` (`MEMORY_UPDATE_BLOCKED`). Неизвестный ключ отбрасывается с warning, инъекция в имени поля невозможна.
 8a. `ensure_schema(db)`: гоняет `SQL_CHAT_DIGESTS`, `SQL_RSS`, `SQL_MEMORY_PROMPT` и `SQL_MESSAGES_EMBEDDING_INDEX` из `create_tables.py`; индекс ставится только при наличии таблицы `messages` (проверка `to_regclass('messages')` по `search_path`), при её отсутствии — warning и пропуск.
 9. `DBTasks.cleanup_stale_tasks(expire_hours=12)`: `running` → `pending`, старые `pending` → `expired`.
 10. `drop_all_tables_and_reset_schema`: `DROP SCHEMA public CASCADE; CREATE SCHEMA public; GRANT ...`.
 
 11. `DBUsers.is_blocked(tg_id)`: `SELECT is_blocked FROM users WHERE tg_id = $1`; `fetchval` → `bool`, ошибка → `False` (fail-open). Используется в `ingest` для скрытия заблокированных из виджета.
+
+12. `settings` (модуль настроек, файл `database/settings.py`) — пары `key VARCHAR(64) PRIMARY KEY`, `value TEXT`, `updated_at`; объявлена в `create_tables.py` как `SQL_SETTINGS`, входит в `ensure_schema`. `DBSettings` даёт `get/set/delete` и хелперы `get_bool/get_int`; ошибки чтения не роняют бота (возвращается значение по умолчанию). Сейчас хранит `stt_enabled` (осознанный выбор из `/stt`, перекрывает `.env STT_ENABLED`), `stt_load_fails` (счётчик неудачных загрузок Kairos), `stt_notice_pending` (нужно ли подтвердить успешное включение после перезапуска).
 
 ## Обработка ошибок
 

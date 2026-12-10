@@ -4,10 +4,41 @@ from logs.set_logger import logger
 from database import db
 
 
+# Колонки memories, которые вообще можно писать. Ключи приходят из JSON-бэкапа
+# и из инструментов агента, поэтому имя колонки в SQL берётся только отсюда:
+# галлюцинированное/лишнее поле не попадёт в запрос.
+MEMORY_WRITABLE_COLUMNS = frozenset({
+    "id", "tg_id", "category", "content", "embedding",
+    "memory_status", "superseded_by", "is_core",
+    "created_at", "updated_at",
+})
+
+# При UPDATE эти поля не трогаем: статус меняется только через mark_superseded,
+# время — NOW(), id/created_at неизменяемы.
+MEMORY_UPDATE_BLOCKED = frozenset({
+    "id", "memory_status", "superseded_by", "created_at", "updated_at",
+})
+
+
 class DBMemories():
     def __init__(self):
         self.db = db
         self.fact_categories: list[dict] = []
+
+
+    @staticmethod
+    def _clean_fields(data: dict, for_update: bool = False) -> dict:
+        """Оставляет только известные колонки memories (и только изменяемые при UPDATE)."""
+        clean = {}
+        for key, value in data.items():
+            if key not in MEMORY_WRITABLE_COLUMNS:
+                logger.warning("[DBMemories] Неизвестное поле '%s' отброшено.", key)
+                continue
+            if for_update and key in MEMORY_UPDATE_BLOCKED:
+                logger.warning("[DBMemories] Поле '%s' нельзя менять через UPDATE.", key)
+                continue
+            clean[key] = value
+        return clean
 
 
 
@@ -39,26 +70,45 @@ class DBMemories():
 
 
     async def get_section_facts(self, category: str) -> list[dict]:
-        """Живые факты одного раздела — в порядке добавления (новые в конце)."""
+        """Живые факты ядра раздела — в порядке добавления (новые в конце).
+
+        В промпт идут только `is_core = TRUE`; остальные живут в архиве и
+        доступны через карту, `search_facts` и подхват.
+        """
         query = """
             SELECT id, content, updated_at
             FROM memories
-            WHERE category = $1 AND memory_status = 'live'
+            WHERE category = $1 AND memory_status = 'live' AND is_core = TRUE
             ORDER BY id ASC;
         """
         records = await self.db.fetch(query, category)
         return [dict(rec) for rec in records] if records else []
 
 
+    async def count_archive_facts(self, category: str) -> int:
+        """Сколько живых НЕ-ядерных фактов лежит в разделе (для ссылки в промпте)."""
+        query = """
+            SELECT count(*)
+            FROM memories
+            WHERE category = $1 AND memory_status = 'live' AND is_core = FALSE;
+        """
+        return int(await self.db.fetchval(query, category) or 0)
+
+
     async def get_map_rows(self) -> list[dict]:
-        """Полки архива: категории без рендера в промпт + число живых фактов."""
+        """Полки архива: все категории + число живых НЕ-ядерных фактов.
+
+        Разделы промпта тоже попадают сюда, если у них есть условные факты:
+        иначе агент не знал бы, что они существуют.
+        """
         query = """
             SELECT c.name,
                    c.description,
-                   count(m.id) FILTER (WHERE m.memory_status = 'live') AS facts
+                   count(m.id) FILTER (
+                       WHERE m.memory_status = 'live' AND m.is_core = FALSE
+                   ) AS facts
             FROM facts_categories c
             LEFT JOIN memories m ON m.category = c.name
-            WHERE c.in_prompt = FALSE
             GROUP BY c.name, c.description
             ORDER BY facts DESC, c.name ASC;
         """
@@ -131,7 +181,10 @@ class DBMemories():
 
     async def add_fact(self, fact_data: dict) -> Optional[int]:
         """Добавить факт и вернуть его id (или None в случае ошибки)."""
-        fact_dict = fact_data.copy()
+        fact_dict = self._clean_fields(fact_data)
+        if not fact_dict:
+            logger.error("[DBMemories] add_fact: после фильтрации не осталось полей.")
+            return None
 
         # Если передали список чисел в embedding, переводим в формат строки pgvector
         if 'embedding' in fact_dict and isinstance(fact_dict['embedding'], list):
@@ -175,13 +228,14 @@ class DBMemories():
             category: str = None, 
             limit: int = 10,
             min_similarity: float = 0.75,  # <-- ПОРОГ КАЧЕСТВА (0.0 - 1.0)
-            include_sections: bool = True
+            exclude_core: bool = False
         ) -> list[dict]:
             """Универсальный векторный поиск с порогом отсечения шума.
 
             Устаревшие факты (`memory_status <> 'live'`) не возвращаются никогда:
             они остаются в базе как история, но не мешают текущим ответам.
-            include_sections=False — не искать в разделах, которые и так в промпте.
+            exclude_core=True — не искать ядро: оно и так всегда в промпте,
+            а условные факты разделов (is_core = FALSE) искать нужно.
             """
             emb_str = str(embedding)
             
@@ -194,10 +248,8 @@ class DBMemories():
             
             param_idx = 3
 
-            if not include_sections:
-                conditions.append(
-                    "category NOT IN (SELECT name FROM facts_categories WHERE in_prompt = TRUE)"
-                )
+            if exclude_core:
+                conditions.append("is_core = FALSE")
             
             if tg_id is not None:
                 conditions.append(f"tg_id = ${param_idx}")
@@ -231,7 +283,7 @@ class DBMemories():
         if not fact_ids:
             return []
         query = """
-            SELECT id, content, category, tg_id, created_at
+            SELECT id, content, category, tg_id, created_at, is_core
             FROM memories
             WHERE id = ANY($1::bigint[])
             ORDER BY id ASC;
@@ -243,7 +295,7 @@ class DBMemories():
     async def fetch_relative_dated(self, days: int) -> list[dict]:
         """Живые факты старше N дней — кандидаты в архив (гниющие «сегодня/завтра»)."""
         query = """
-            SELECT id, content, category, created_at
+            SELECT id, content, category, created_at, is_core
             FROM memories
             WHERE memory_status = 'live'
               AND created_at < NOW() - make_interval(days => $1)
@@ -319,7 +371,9 @@ class DBMemories():
             return False
         
         fact_id = fact_dict.pop('id')
+        fact_dict = self._clean_fields(fact_dict, for_update=True)
         if not fact_dict:
+            logger.error("[DBMemories] edit_fact: после фильтрации не осталось полей.")
             return False
             
         if 'embedding' in fact_dict and isinstance(fact_dict['embedding'], list):

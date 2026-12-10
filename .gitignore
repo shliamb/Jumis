@@ -18,3 +18,4 @@ jumis/logs/files/*.log
 jumis/logs/files/*.log.*
 downloads
 .idea/*
+docker-compose.override.yml

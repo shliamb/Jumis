@@ -1,6 +1,7 @@
 #! jumis/vector/embedder.py
 import os
 import asyncio
+import threading
 import torch
 from sentence_transformers import SentenceTransformer
 from typing import List, Union
@@ -18,24 +19,48 @@ class TextEmbedder:
     """
     Асинхронный класс для генерации векторов (эмбеддингов).
     Вычисления вынесены в отдельный тред, чтобы не блокировать event loop.
+
+    Модель грузится лениво, при первом обращении. Это позволяет на старте
+    выбрать устройство: если локальная транскрибация выключена, эмбеддинги
+    считаются на CPU (`set_force_cpu(True)`) и видеопамять остаётся свободной.
     """
     def __init__(self, model_name: str = DEFAULT_MODEL):
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.model_name = model_name
         self.cache_dir = MODELS_DIR
-        
-        # Загружаем модель (если нет локально в models/ — скачает туда один раз)
-        logger.info("Embedder init: model=%s device=%s", self.model_name, self.device)
-        self.model = SentenceTransformer(
-            model_name_or_path=self.model_name,
-            device=self.device,
-            cache_folder=self.cache_dir
-        )
-        logger.info("Embedder ready: model=%s", self.model_name)
+        self.model = None
+        self.device = None
+        self.force_cpu = False
+        self._load_lock = threading.Lock()
+
+    def set_force_cpu(self, flag: bool) -> None:
+        """Принудительно CPU (когда GPU нужен только для STT, а STT выключена)."""
+        self.force_cpu = bool(flag)
+        if self.model is not None and self.force_cpu and self.device == "cuda":
+            logger.warning("Embedder уже загружен на GPU — смена устройства применится после перезапуска")
+
+    def _ensure_model(self):
+        """Загрузка модели ровно один раз (потокобезопасно, может идти в треде)."""
+        if self.model is not None:
+            return self.model
+        with self._load_lock:
+            if self.model is None:
+                if self.force_cpu:
+                    device = "cpu"
+                else:
+                    device = "cuda" if torch.cuda.is_available() else "cpu"
+                logger.info("Embedder init: model=%s device=%s", self.model_name, device)
+                self.model = SentenceTransformer(
+                    model_name_or_path=self.model_name,
+                    device=device,
+                    cache_folder=self.cache_dir
+                )
+                self.device = device
+                logger.info("Embedder ready: model=%s device=%s", self.model_name, device)
+        return self.model
 
     def _encode_sync(self, texts: Union[str, List[str]]) -> List[List[float]]:
-        """ Внутренний синхронный метод генерации векторов на GPU """
-        embeddings = self.model.encode(
+        """ Внутренний синхронный метод генерации векторов """
+        embeddings = self._ensure_model().encode(
             texts, 
             convert_to_numpy=True, 
             normalize_embeddings=True  # Нормализуем для удобного поиска по косинусу

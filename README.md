@@ -39,11 +39,12 @@ removed from the queue; not needed — cleared.
 | Models | `litellm` — DeepSeek by default, others via API key |
 | Database | PostgreSQL 17 + `pgvector` |
 | Search and memory | `sentence-transformers`, `multilingual-e5-base`, 768 dimensions |
-| Speech | `kairos-asr`, local, on GPU |
+| Speech | `kairos-asr`, local, on GPU (optional) |
 | Runtime | `docker compose`: the bot and the database in containers |
 
-> An NVIDIA GPU is required for now: the speech model loads at startup. On a GPU transcription is
-> instant. A CPU mode is planned; forks are welcome.
+> An NVIDIA GPU is not required: the installer asks whether to load the speech model. Without it the
+> bot still works, but voice messages are not transcribed — send text instead. Toggle Kairos later with
+> `/stt` in the admin panel (it takes or frees VRAM).
 
 ## Installation
 
@@ -54,16 +55,19 @@ cd Jumis
 ```
 
 The script checks Docker and the GPU, then asks for the bot token, `admin_id`, `api_id` and `api_hash`
-from [my.telegram.org](https://my.telegram.org), and LLM keys. Enter keeps the current value or skips
-the step; running it again is safe and does not overwrite what you entered. Manual path: copy `.env.example` → `.env` and
-`.env.llm.example` → `.env.llm`, then `docker compose up -d --build`.
+from [my.telegram.org](https://my.telegram.org), LLM keys, and whether to load the speech model.
+Enter keeps the current value or skips the step; running it again is safe and does not overwrite what
+you entered. Manual path: copy `.env.example` → `.env` and
+`.env.llm.example` → `.env.llm`, then `docker compose up -d --build`; on an NVIDIA host also
+`cp docker-compose.gpu.yml docker-compose.override.yml` (otherwise the container sees no GPU).
 
 ## First start
 
 1. Send `/start` to the bot — it remembers you as the owner.
 2. Send `/login` and confirm in the Telegram app (QR link or code). If the account is not connected
    yet, the bot offers this itself.
-3. That's it. Tables are created automatically; after that just talk.
+3. Voice transcription: `/stt` — turn Kairos on the GPU on or off.
+4. That's it. Tables are created automatically; after that just talk.
 
 ## How to use it
 
@@ -79,8 +83,8 @@ The list keeps growing, so there is nothing to memorise.
 
 - All conversations and memories are vectorised: things are found by meaning, not by keywords.
 - Memory is pulled into every answer and extended by the agent as you talk.
-- At night it cleans junk, compresses old conversations into digests and backs up the database. At
-  05:00 the bot restarts to release GPU memory. From
+- At night it cleans junk, compresses old conversations into digests and backs up the database. With
+  transcription enabled the bot also restarts at 05:00 to release GPU memory. From
   the admin panel you can export and import tables as JSON by category.
 
 Limits: one owner, private chats only. It never answers anyone by itself — sending always follows

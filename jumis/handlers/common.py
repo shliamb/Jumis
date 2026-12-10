@@ -1,7 +1,33 @@
 #from database.users import get_user_by_tg
 from aiogram import types
-from config import ADMIN_ID
+from config import ADMIN_ID, DOCKER
 from logs.set_logger import logger
+import asyncio
+import os
+import sys
+
+
+async def delayed_restart(bot):
+    """Фоновая процедура корректного завершения и перезапуска.
+
+    Даём хэндлеру ответить (Telegram получает 200 OK), закрываем HTTP-сессию
+    бота и перезапускаем процесс: в Docker — sys.exit(0) под restart-политикой,
+    локально — os.execv.
+    """
+    await asyncio.sleep(1.5)
+
+    try:
+        await bot.session.close()
+    except Exception as e:
+        logger.warning("Ошибка при закрытии сессии бота: %s", e)
+
+    if DOCKER:
+        logger.info("🚀 [DOCKER RESTART]: Завершаем процесс sys.exit(0)...")
+        sys.exit(0)
+    else:
+        logger.info("💻 [LOCAL RESTART]: Подменяем процесс через os.execv...")
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+
 
 async def typing(action):
     """ Визуализация подготовки ответа бота """

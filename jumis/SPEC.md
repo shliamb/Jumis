@@ -5,7 +5,7 @@
 - `run_bot.py` — сборка и запуск всех сервисов в одном asyncio-процессе, создание `Bot` напрямую, подключение модулей `cleaner` (схема дайджестов + системный крон уборки), `pgbackup` (ночной pg_dump + системный крон бэкапа), `rss` (мировые новости: фиды в БД, сводки со сносками; системного крона нет — сбор только по просьбе), `memory` (разделы промпта, карта архива, подхват, ночная склейка дублей) и `telethoner` (userbot + машина входа в Telegram + уведомления о состоянии сессии). `SIGTERM` от `docker stop` превращается в `KeyboardInterrupt`, поэтому shutdown-блок отрабатывает и в контейнере.
 - `config.py` — единственное место настроек: путь к файлу сессии (`PATH_SESSION`, абсолютный, по умолчанию `<корень>/state/session_jumis.session`, переопределяется `SESSION_PATH`), признак контейнера `DOCKER` (из `IN_DOCKER`), адрес БД (`HOST`/`PORT` из `DB_HOST`/`DB_PORT`), контейнерные пути логов/бэкапов/JSON и безопасный разбор `.env` (отсутствие ключа не роняет процесс).
 - `create_session.py` — резервный вход из терминала на тот же `PATH_SESSION` (только при остановленном боте).
-- `docker-compose.yml` + `Dockerfile.jumis` + `.dockerignore` — запуск бота и базы контейнерами: host-сеть (VPN хоста), GPU, каталог `state/` смонтирован (файл сессии один на хосте и в контейнере), данные — томами `./jumis/logs`, `./jumis/backups`, `./jumis/json`, `./jumis/downloads`, `./models_cache`.
+- `docker-compose.yml` + `Dockerfile.jumis` + `.dockerignore` — запуск бота и базы контейнерами: host-сеть (VPN хоста), каталог `state/` смонтирован (файл сессии один на хосте и в контейнере), данные — томами `./jumis/logs`, `./jumis/backups`, `./jumis/json`, `./jumis/downloads`, `./models_cache`. GPU-доступ вынесен в `docker-compose.gpu.yml`: `install.sh` при наличии видеокарты копирует его в `docker-compose.override.yml` (compose подхватывает сам). Это доступ к устройству, а не резервация видеопамяти: память занимает только загрузка Kairos при включённой транскрибации.
 
 - `install.sh` — идемпотентная установка с нуля: проверка docker/compose/NVIDIA, создание `.env`/`.env.llm` из примеров и интерактивное заполнение (Enter — оставить текущее или пропустить пустое; без TTY вопросы пропускаются), генерация пароля БД, перенос старой сессии в `state/`, пересборка образа только при изменениях кода, `docker compose up -d` и ожидание готовности базы и бота.
 
@@ -14,7 +14,8 @@
 - `.env`: `telegram_bot_token`, `admin_id`, `api_id`, `api_hash`, `USER_DB`, `PASSWORD_DB`, `POSTGRES_DB`, `LOG_LEVEL`; необязательные `TZ`, `PUID`/`PGID` (см. `docker-compose.yml`).
 - Переменные окружения/константы в `config.py`: `IN_DOCKER` → `DOCKER` (запуск в контейнере), `DB_HOST`/`DB_PORT` → `HOST`/`PORT` (по умолчанию `localhost:15433`; в compose — `127.0.0.1:15433`, порт публикует сервис postgres), `TIME_ZONE`, `HISTORY_LIMIT`, `LLM_TIMEOUT`, `LLM_TEMPERATURE`, `USE_RICH_MESSAGES`, `BUFFER_IDLE_SEC`, `PATH_SESSION`, `TELETHON_CATCH_UP`; логирование: `LOG_LEVEL`, `LOG_TO_CONSOLE`, `LOG_MAX_SIZE_MB`, `LOG_BACKUP_COUNT`.
 - `SESSION_PATH` (окружение) — путь к файлу сессии; в compose `/state/session_jumis.session` (том `./state:/state`); пусто/нет — `<корень>/state/session_jumis.session`.
-- Ночной перезапуск: `NIGHTLY_RESTART_AT` (`05:00` по умолчанию; пустая строка — выключено).
+- Ночной перезапуск: `NIGHTLY_RESTART_AT` (`05:00` по умолчанию; пустая строка — выключено). Запускается только при включённой локальной транскрибации: без Kairos перезапускать нечего.
+- Локальная транскрибация: `STT_ENABLED` (`1` по умолчанию) — значение по умолчанию для установки; ручной выбор в `/stt` хранится в БД (`settings.stt_enabled`) и перекрывает его.
 - Голосовые владельца: `VOICE_SOURCE` (`mtproto` по умолчанию или `botapi`), `VOICE_WAIT_SEC` (2.5 с),
   `VOICE_API_TIMEOUT` (10 с); `mytelethon` передаётся в `JumisAgent` для запасного канала.
 - Запуск: `python jumis/run_bot.py` из корня проекта или `docker compose up -d --build`; Python добавляет каталог `jumis/` в `sys.path`, поэтому плоские импорты (`from config import ...`) работают.
@@ -41,6 +42,7 @@
 4a. Память: `Memory(db_memory, llm)` сразу после `LLMWorker` → `llm.memory`, `dp["memory"]`; затем `Cleaner(...)`, которому ставится `cleaner.memory = memory` (ночная уборка памяти идёт тем же кроном). Блоки памяти (правила/стили/паспорт + карта) собираются из БД в `get_tools` на каждый запрос, отдельного прогрева нет.
 4b. Userbot: после `dp.bot` и `lang_admin` создаётся `UserbotNotifier(bot, ADMIN_ID, lang, state_provider=lambda: mytelethon.auth.state)` → `mytelethon.on_state_change = notifier.on_state_change`, `dp["userbot_notifier"]`. Первое уведомление придёт само: `run()` определит состояние сессии и вызовет колбэк; `notifier.start()` в рабочем цикле включает только суточное напоминание.
 4c. вход в Telegram больше не требует терминала: если сессии нет, бот пишет владельцу и предлагает кнопку `login:start` (см. [SPEC handlers](handlers/SPEC.md) и [SPEC telethoner](telethoner/SPEC.md)).
+4d. Транскрибация: после `cleaner.ensure_schema()` (там же создаётся `settings`) читается `settings.stt_enabled` (иначе `STT_ENABLED`), вызывается `stt.configure(...)`; при включённом флаге — `await stt.load()` (Kairos + прогрев), при выключенном модель не грузится и `kairos_asr` не импортируется. Затем `embedder.set_force_cpu(not stt_enabled)`: без локальной расшифровки эмбеддинги идут на CPU, видеопамять остаётся свободной. Параллельно в БД: `stt_load_fails` (счётчик), `stt_notice_pending` (подтверждение включения).
 5. Проверяются динамические enum категорий (`get_tools_for_agent`), вывод — на уровне DEBUG.
 6. `Bot(TELEGRAM_BOT_TOKEN, default=DefaultBotProperties(parse_mode=HTML))` → `dp.bot`; подключение роутеров `ALL_ROUTERS`; создание `IngestionWorker`, `JsonBackup`, `JumisAgent`; `llm.set_jumis_agent`, `scheduler.set_agent/set_bot`, `cleaner.register()` и `backups.register()` (обработчики системных кронов в планировщике).
 7. Однократно отправляется приветствие админу через агента (`send_startup_greeting`).
@@ -60,7 +62,9 @@
 15. Ночной перезапуск (05:00, после уборки 03:30 и бэкапа 04:30): отдельная задача
     `nightly_restart()` спит до `NIGHTLY_RESTART_AT`, затем посылает себе SIGTERM —
     штатное закрытие Telethon/БД, контейнер поднимает `restart: unless-stopped`.
-    Сбрасывает арены ONNX Runtime и PyTorch, накопленные за день.
+    Сбрасывает арены ONNX Runtime и PyTorch, накопленные за день. Если локальная
+    транскрибация выключена (`stt.enabled == False`) — задача выходит сразу: GPU-модель
+    не загружалась, перезапускать нечего; заодно не будет приветствия в 05:00.
 
 ### Известная проблема (Roadmap): приветствие после ночного рестарта
 
@@ -72,6 +76,7 @@
 
 - Ночной бэкап без нужной утилиты (в контейнере `pg_dump` 17, на хосте `docker`) — error в лог, дамп не создаётся, файлы не мусорятся (`.part` удаляется).
 - Сбой памяти (блоки промпта, подхват, ночная уборка) не валит старт и не ломает ответы: ошибка пишется в лог, соответствующий шаг пропускается.
+- Сбой загрузки Kairos: бот поднимается без транскрибации (`stt.enabled=False`), владельцу приходит сообщение с причиной и кнопками «Повторить» / «Оставить выключенной»; после двух неудач подряд флаг в БД автоматически ставится в «выкл».
 - Сбой userbot (нет сессии, отозванный ключ, нет сети) не валит бота: `mytelethon.run` живёт своим циклом и сообщает состояние; ошибка уведомления логируется и на работу сервисов не влияет.
 - Файл сессии занят вторым процессом → состояние `locked` и предупреждение владельцу вместо бесконечного переподключения.
 - Невалидное `NIGHTLY_RESTART_AT` (не `HH:MM`) → error в лог, ночной перезапуск выключается,
